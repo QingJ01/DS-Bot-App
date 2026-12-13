@@ -1,0 +1,13 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {compileFunction} from 'node:vm';
+import {stripTypeScriptTypes} from 'node:module';
+function load(file,imports,names){const text=readFileSync(new URL('../entry/src/main/ets/features/'+file,import.meta.url),'utf8').replace(/^import .*;\r?\n/gm,'');const js=stripTypeScriptTypes(text,{mode:'strip'}).replace(/^export /gm,'');return compileFunction(js+'\nreturn {'+names.join(',')+'};',Object.keys(imports))(...Object.values(imports));}
+const schedules=load('schedule-model.ts',{},['initialSchedule','schedulePayload']);
+const usage=load('usage-model.ts',{},['summarizeUsage','ranges']);
+const {HostPanelModel}=load('HostPanelModel.ts',{...schedules,...usage},['HostPanelModel']);
+function fixture(){const calls=[];const model=new HostPanelModel(()=>{});const client={state:async()=>({bots:[{id:'b1',name:'Bot'}],rooms:[]}),action:async(endpoint,payload)=>{calls.push([endpoint,payload]);if(endpoint==='memory-ask')return{reply:'Changed',view:{entries:[],summary:null}};if(endpoint==='schedule-create')return{available:true,tasks:[]};return{};},resolveApproval:async(id,decision)=>{calls.push(['approval-resolve',{id,decision}]);return{accepted:true};}};model.configure(client);return{model,calls,client};}
+test('memory mutation uses the real bot-scoped protocol and preserves the returned view',async()=>{const f=fixture();f.model.selectBot('b1');f.model.field('memoryQuestion','Remember my language');await f.model.askMemory();assert.deepEqual(f.calls,[['memory-ask',{botId:'b1',text:'Remember my language'}]]);assert.equal(f.model.state.memoryReply,'Changed');});
+test('task creation validates before contacting the host and uses the mobile when contract',async()=>{const f=fixture();await f.model.createSchedule();assert.equal(f.calls.length,0);assert.ok(f.model.state.error);f.model.scheduleField('target','b1');f.model.scheduleField('title','Daily check');f.model.scheduleField('prompt','Check my backlog');f.model.scheduleField('timeZone','Asia/Shanghai');f.model.scheduleField('time','09:00');await f.model.createSchedule();assert.equal(f.calls[0][0],'schedule-create');assert.deepEqual(f.calls[0][1].when,{kind:'daily',time:'09:00',timeZone:'Asia/Shanghai'});});
+test('approval resolves by live shared ID and withdraws the row after success',async()=>{const f=fixture();f.model.state.approvals=[{id:'approval-1',toolName:'bash'}];await f.model.answerApproval('approval-1','rejected');assert.deepEqual(f.calls,[['approval-resolve',{id:'approval-1',decision:'rejected'}]]);assert.equal(f.model.state.approvals.length,0);});

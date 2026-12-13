@@ -44,3 +44,21 @@ __pycache__/
 
 # Bytecode from the record-browser-gif encoder's local media tests.
 __pycache__/
+
+# HarmonyOS generated builds, local toolchain configuration and signing credentials.
+/apps/harmonyos/**/build/
+/apps/harmonyos/**/.hvigor/
+/apps/harmonyos/**/.ohpm/
+/apps/harmonyos/**/oh_modules/
+/apps/harmonyos/**/local.properties
+/apps/harmonyos/**/signing/
+/apps/harmonyos/**/*.hap
+/apps/harmonyos/**/*.app
+/apps/harmonyos/**/*.p12
+/apps/harmonyos/**/*.p7b
+/apps/harmonyos/**/*.cer
+/apps/harmonyos/**/*.jks
+/apps/harmonyos/**/*.keystore
+/apps/harmonyos/.relay-test/
+/apps/harmonyos/.idea/
+/apps/harmonyos/build-profile.json5

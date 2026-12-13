@@ -1,0 +1,8 @@
+{
+  "modelVersion": "6.1.1",
+  "name": "ds-bot-harmonyos",
+  "version": "0.1.0",
+  "description": "DS Bot HarmonyOS NEXT preview",
+  "license": "Apache-2.0",
+  "dependencies": {}
+}
