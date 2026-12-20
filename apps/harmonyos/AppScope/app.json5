@@ -1,0 +1,11 @@
+{
+  "app": {
+    "bundleName": "io.github.qingj01.dsbot.harmonyos",
+    "vendor": "DS Bot contributors",
+    "versionCode": 38,
+    "versionName": "0.3.24",
+    "icon": "$media:app_icon",
+    "label": "$string:app_name"
+  }
+}
+

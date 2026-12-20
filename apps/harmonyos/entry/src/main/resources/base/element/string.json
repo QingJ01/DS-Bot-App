@@ -1,0 +1,7 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "DS Bot HS mobile preview" },
+    { "name": "ability_desc", "value": "Connect to your DS Bot desktop" },
+    { "name": "app_name", "value": "DS Bot HS" }
+  ]
+}
