@@ -65,3 +65,19 @@
 - 用量页改按 `usage-summary` 真实结构展示：今天/近 7 天/近 30 天的输入、缓存、输出、请求数，以及按模型的用量；必须选 Bot 才显示（端点要求 botId）。此前把扁平字段当总量，故看不到数据。
 - 连接器改读 `state.connectors.connectors` 与 `row.state`，`ready` 视为已连接；此前读错层导致“客户端没有”。
 - 回车发送仍为手机本地三档。183 项本地回归、原生编译签名通过；0.3.4 已装机。真机截图确认已成功新建 Bot（“鸿蒙测试bot”）并进入编辑页，说明新建与机器人详情链路可用；侧边栏与用量/连接器页仍待用户点验。
+
+## 文档更正（2026-12-19）
+
+以下两处与当前代码和安卓当前 HEAD 不符，特此更正；历史小节原文保留以记录当时说法。
+
+- 0.3.3 节称“设置首页‘团队’新增‘新建 Bot’‘新建群聊’……入口对应安卓版 Drawer 的 Create new Bot / Create group chat”。经核对：当前设置首页 hub（`components/SettingsPanel.ets:248-280`）并没有这两行，新建入口在 `pages/RelayIndex.ets:808-815`；安卓当前 HEAD 没有持久抽屉，新建入口是首页右上角 ＋ 打开的 New chat Sheet（`apps/mobile/src/App.tsx:555-559`）。
+- 0.3.4 节称鸿蒙侧边栏“对应安卓版 Drawer 的搜索、新建、设置结构”。经核对：安卓没有持久抽屉，首页本身就是会话列表，顶部是设置/搜索/＋三个浮动图标（`apps/mobile/src/App.tsx:432-448`），`showNavigation` 只是回首页并刷新（`apps/mobile/src/App.tsx:274`）。鸿蒙侧边栏属于与安卓不一致的结构，应按安卓首页形态收敛，而不是当作安卓对照物。
+
+## 0.3.21 补齐与主机缺口（2026-12-20）
+
+- 用量页改用主机 `usage { timeZone }`（`usageView` 返回 `owners/models/kinds/rows=[hour, owner, model, kind, input, cacheRead, cacheWrite, output, calls]`）；补今日/7天/30天/12周/12月/自定义范围、owner/model 筛选、按时间分桶图与排行汇总。
+- 未读：安卓使用 `notifications-list/notifications-read/notifications-preferences`，0.4.13 `remote-endpoints.js` 的 TEAM_ENDPOINTS 中没有这些端点，因此无法复刻主机侧读状态收件箱。鸿蒙改接主机真实 `notices` 端点：`RelayAppModel` 维护本地已读游标，首页显示未读圆点与“N 个未读 ↑”回跳；这不等于安卓通知收件箱。
+- 设置：新增“群聊”（`state.rooms` + 删除群聊）、“定时任务”（`schedules`）、“反馈与诊断”（`diagnostics/diagnostics-log/diagnostics-clear`）。
+- 仍未实现（主机远程端点不支持）：Feedback 的“复制/下载完整日志”与手动打开 issue（鸿蒙无对应共享/剪贴板路径）；Mobile devices（`phone-*` 为 computer-only）；Harness settings（`engine-*` 为 computer-only）；Skills/Plugins（`plugins-*` 为 computer-only）；Android 的 `notifications-*` 收件箱。
+- 新建 DSH Agent：接入 `add-agent`；`agent-chat {agentId}` 读取最新 Session；`stop-agent` 停止。Agent 详情页与多 Session 管理仍在电脑端。
+- 图片：新增系统相机选择器、文件选择器（仅图片）、保存图片（系统保存选择器）、接收图片失败重试；最大 8 张/10MiB/异步压缩保持不变。相机与文件选择需真机验收。

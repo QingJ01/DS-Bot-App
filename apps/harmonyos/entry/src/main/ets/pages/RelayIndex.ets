@@ -2,16 +2,19 @@ import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { appVersionLabel } from '../relay/AppInfo';
 import { util } from '@kit.ArkTS';
 import { KeyboardAvoidMode } from '@kit.ArkUI';
-import { RelayAppModel, RelayViewState, RelayConversation, RelayChatItem, RelayNeed, initialRelayView } from '../relay/RelayAppModel';
+import { RelayAppModel, RelayViewState, RelayConversation, RelayChatItem, RelayImageRef, RelayNeed, initialRelayView } from '../relay/RelayAppModel';
 import { RelayConnection } from '../relay/RelayConnection';
 import { NativeRelaySocket } from '../relay/NativeRelaySocket';
 import { RelayStore } from '../relay/RelayStore';
 import type { PhonePrefs } from '../relay/RelayStore';
 import { verifyNativeRelayCrypto } from '../relay/RelaySelfTest';
 import { SettingsPanel } from '../components/SettingsPanel';
+import { CharacterAvatar } from '../components/CharacterAvatar';
+import { AppIconButton } from '../components/AppIcon';
+import type { BotLook } from '../relay/Characters';
 import { PhonePalette, phonePalette, visibleConversations, conversationKey, conversationPreview, conversationTime,
-  initials, rowText, chatItemKey, lastMessageSignature, itemImages } from '../relay/Presentation';
-import { pickRelayPhotos } from '../relay/ImageAttach';
+  initials, rowText, chatItemKey, lastMessageSignature, itemImages, needsEntryText, isSystemChatItem, systemLineText } from '../relay/Presentation';
+import { pickRelayPhotos, pickRelayPhotoFromCamera, pickRelayImagesFromFiles, saveRelayImage, MAX_PHOTOS } from '../relay/ImageAttach';
 import type { RelayPhoto } from '../relay/ImageAttach';
 import { common } from '@kit.AbilityKit';
 import { cloudAuthFor } from '../relay/CloudAuth';
@@ -21,6 +24,11 @@ import { authCallbackInbox } from '../relay/AuthCallbackInbox';
 import type { CloudAuthClient } from '../relay/CloudAuth';
 import { DEFAULT_CLOUD_AUTH_ISSUER } from '../relay/CloudAuthCore';
 import type { CloudAuthProviderId } from '../relay/CloudAuthCore';
+
+interface AvatarAnswer { botId?: string; roomId?: string; ref?: string; image?: string; }
+interface AvatarQuery { botId?: string; roomId?: string; }
+interface AvatarRef { imageRef?: string; shape?: string; color?: string; }
+interface ConversationWithAvatar extends RelayConversation { avatar?: AvatarRef; color?: string; }
 
 @Entry
 @Component
@@ -39,7 +47,7 @@ struct RelayIndex {
   @State private accountEmail: string = '';
   @State private accountProviders: string = '';
   @State private accountError: string = '';
-  @State private accountLabel: string = '需要登录';
+  @State private accountLabel: string = '';
   @State private deviceStep: string = 'idle';
   @State private deviceUserCode: string = '';
   @State private deviceMessage: string = '';
@@ -52,28 +60,36 @@ struct RelayIndex {
   private deviceIssuer: string = '';
   @State private showConnectionInfo: boolean = false;
   @State private showPaste: boolean = false;
-  @State private drawerOpen: boolean = false;
   @State private showSettings: boolean = false;
   @State private settingsInitialPage: string = 'hub';
-  @State private drawerQuery: string = '';
-  @State private showNewMenu: boolean = false;
   @State private settingsBotId: string = '';
   @State private phoneTheme: string = 'system';
   @State private phoneLang: string = 'zh';
   @State private phoneNotify: boolean = true;
+  @State private hostLocale: string = '';
+  @State private systemLang: string = '';
   @State private showNeeds: boolean = false;
+  @State private searching: boolean = false;
+  @State private query: string = '';
   @State private roomTitle: string = '';
   @State private roomId: string = '';
   @State private roomMembers: string[] = [];
   @State private photoCount: number = 0;
   @State private imageCache: Record<string, string> = {};
+  @State private avatarCache: Record<string, string> = {};
   @State private approvalBusy: string = '';
+  @State private needDraft: string = '';
   @State private zoomUri: string = '';
+  @State private showNewMenu: boolean = false;
+  @State private homeScrolled: boolean = false;
+  @State private showAttachMenu: boolean = false;
   private photos: RelayPhoto[] = [];
   private systemDark: boolean = false;
+  private dark: boolean = false;
   @State private newMessages: boolean = false;
   @State private expandedProcesses: string[] = [];
   private chatScroller: Scroller = new Scroller();
+  private homeScroller: Scroller = new Scroller();
   private followTail: boolean = true;
   private scrollTimer: number = -1;
   private alive: boolean = true;
@@ -93,8 +109,34 @@ struct RelayIndex {
     } else if (next.screen === 'chat' && changedTail) {
       this.newMessages = true;
     }
-    this.state = next;
-    if (next.screen === 'chat') { void this.loadImages(next.items); }
+    if (this.stateChanged(this.state, next)) {
+      this.state = next;
+      void this.loadAvatars();
+      if (next.screen === 'chat') { void this.loadImages(next.items); }
+    }
+  }
+
+  private stateChanged(cur: RelayViewState, next: RelayViewState): boolean {
+    return cur.ready !== next.ready ||
+      cur.busy !== next.busy ||
+      cur.refreshing !== next.refreshing ||
+      cur.connected !== next.connected ||
+      cur.running !== next.running ||
+      cur.reconnecting !== next.reconnecting ||
+      cur.connectionCode !== next.connectionCode ||
+      cur.connectionStage !== next.connectionStage ||
+      cur.lastDisconnectCode !== next.lastDisconnectCode ||
+      cur.screen !== next.screen ||
+      cur.status !== next.status ||
+      cur.error !== next.error ||
+      cur.hostName !== next.hostName ||
+      cur.draft !== next.draft ||
+      cur.pending !== next.pending ||
+      cur.pendingForCurrent !== next.pendingForCurrent ||
+      cur.storageUnreadable !== next.storageUnreadable ||
+      conversationKey(next.selected ?? { kind: '', id: '' } as RelayConversation) !== conversationKey(cur.selected ?? { kind: '', id: '' } as RelayConversation) ||
+      (next.items?.length ?? 0) !== (cur.items?.length ?? 0) ||
+      lastMessageSignature(next.items) !== lastMessageSignature(cur.items);
   }
   aboutToAppear(): void {
     this.alive = true;
@@ -102,7 +144,12 @@ struct RelayIndex {
     this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
     const context = this.getUIContext().getHostContext();
     if (!context) { this.localError = '无法取得应用上下文。'; return; }
-    context.resourceManager.getConfiguration().then(configuration => { this.systemDark = configuration.colorMode === 0; this.applyTheme(); });
+    context.resourceManager.getConfiguration().then(configuration => {
+      this.systemDark = configuration.colorMode === 0;
+      const loc = configuration.locale;
+      if (loc) this.systemLang = loc;
+      this.applyTheme();
+    });
     this.store.init(context).then(async (): Promise<void> => {
       verifyNativeRelayCrypto();
       this.auth = cloudAuthFor(this.store.credentials());
@@ -118,7 +165,11 @@ struct RelayIndex {
           this.newMessages = false;
           this.model.select(this.state.conversations[0]);
         } else {
-          this.drawerOpen = true;
+          if (this.state.conversations.length > 0) {
+            this.followTail = true;
+            this.newMessages = false;
+            this.model.select(this.state.conversations[0]);
+          }
         }
       }
     }).catch((error: Error): void => { this.localError = '启动自检失败：' + error.message; });
@@ -133,13 +184,13 @@ struct RelayIndex {
     this.model.dispose();
   }
   private openSettings(page: string, botId: string = ''): void {
-    this.settingsInitialPage = page; this.settingsBotId = botId; this.showSettings = true; this.drawerOpen = false; this.showNewMenu = false;
+    this.settingsInitialPage = page; this.settingsBotId = botId; this.showSettings = true;
   }
   private openComputerConnection(): void {
-    this.showSettings = false; this.drawerOpen = false; this.showNewMenu = false; this.showNeeds = false; this.showAccount = false; this.showConnectionInfo = true;
+    this.showSettings = false; this.showNeeds = false; this.showAccount = false; this.showConnectionInfo = true;
   }
   private openAccount(): void {
-    this.showSettings = false; this.drawerOpen = false; this.showNewMenu = false; this.showNeeds = false; this.showConnectionInfo = false; this.showAccount = true; void this.refreshAccount();
+    this.showSettings = false; this.showNeeds = false; this.showConnectionInfo = false; this.showAccount = true; void this.refreshAccount();
   }
   private async accountMode(server: string): Promise<'off' | 'optional' | 'required'> {
     return this.auth ? (await this.auth.authInfo(server)).authMode : 'off';
@@ -156,7 +207,7 @@ struct RelayIndex {
     this.accountName = session?.user?.displayName || session?.user?.email || '';
     this.accountEmail = session?.user?.email || '';
     this.accountProviders = (session?.user?.providers || []).join(' / ');
-    this.accountLabel = session === undefined ? '需要登录' : (this.accountName || '已登录');
+    this.accountLabel = session === undefined ? this.label('需要登录', 'Sign in needed') : (this.accountName || this.label('已登录', 'Signed in'));
   }
   private async beginAccount(provider: CloudAuthProviderId): Promise<void> {
     if (!this.auth || this.accountBusy) return;
@@ -244,11 +295,11 @@ struct RelayIndex {
       const result = await this.auth.completeFromUrl(uri);
       if (!result.ok) {
         this.accountError = result.error || '登录未完成；现有配对和账号记录已保留。';
-        this.drawerOpen = false; this.showSettings = false; this.showConnectionInfo = false; this.showNeeds = false; this.showAccount = true;
+        this.showSettings = false; this.showConnectionInfo = false; this.showNeeds = false; this.showAccount = true;
         return false;
       }
       await this.refreshAccount();
-      this.accountError = ''; this.showAccount = false; this.drawerOpen = false; this.showSettings = false; this.showConnectionInfo = false;
+      this.accountError = ''; this.showAccount = false; this.showSettings = false; this.showConnectionInfo = false;
       await this.model.reconnect();
       return true;
     } catch {
@@ -263,11 +314,12 @@ struct RelayIndex {
   }
   private applyTheme(): void {
     const dark = this.phoneTheme === 'dark' || (this.phoneTheme !== 'light' && this.systemDark);
+    this.dark = dark;
     this.palette = phonePalette(dark);
   }
   private applyPrefs(prefs: PhonePrefs): void {
     if (prefs.theme === 'light' || prefs.theme === 'dark' || prefs.theme === 'system') this.phoneTheme = prefs.theme;
-    if (prefs.lang === 'en' || prefs.lang === 'zh') this.phoneLang = prefs.lang;
+    if (prefs.lang === 'en' || prefs.lang === 'zh' || prefs.lang === 'host' || prefs.lang === 'system') this.phoneLang = prefs.lang;
     this.phoneNotify = prefs.notify === true;
     this.applyTheme();
   }
@@ -287,10 +339,20 @@ struct RelayIndex {
       this.roomTitle = selected.name; this.roomId = selected.id; this.roomMembers = names; this.openSettings('room');
       return;
     }
+    if (selected.kind === 'agent') {
+      this.localError = this.label('DSH Agent 详情请在电脑端查看。', 'Open DSH Agent details on the computer.');
+      return;
+    }
     this.openSettings('bot', selected.id);
   }
-  private label(zh: string, en: string): string { return this.phoneLang === 'en' ? en : zh; }
-  private txText(zh: string, en: string): string { return this.phoneLang === 'en' ? en : zh; }
+  private label(zh: string, en: string): string {
+    const lang = this.phoneLang;
+    // The host does not report its own language, so "follow host" uses the phone until it does.
+    if (lang === 'host' && this.hostLocale !== '') return this.hostLocale.startsWith('zh') ? zh : en;
+    if (lang === 'host' || lang === 'system') return this.systemLang?.startsWith('zh') ? zh : en;
+    return lang === 'en' ? en : zh;
+  }
+  private txText(zh: string, en: string): string { return this.label(zh, en); }
   private needKindLabel(item: RelayNeed): string {
     if (item.key.startsWith('a-')) return this.txText('需要审批', 'Approval needed');
     if (item.key.startsWith('q-')) return this.txText('需要你回答', 'Needs your answer');
@@ -299,21 +361,36 @@ struct RelayIndex {
   private async loadImages(items: RelayChatItem[]): Promise<void> {
     const sessionId = this.state.selected?.sessionId ?? '';
     if (sessionId === '') return;
+    const refs: RelayImageRef[] = [];
     for (let i = 0; i < items.length; i++) {
-      const refs = itemImages(items[i]);
-      for (let j = 0; j < refs.length; j++) {
-        const ref = refs[j];
+      for (const ref of itemImages(items[i])) {
         const key = sessionId + ':' + ref.attachmentId;
         if (this.imageCache[key] !== undefined) continue;
-        try {
-          const value = await this.connection.call<Record<string, string>>('image', { sessionId, attachmentId: ref.attachmentId, preview: true });
-          const mime = typeof value.mime === 'string' ? value.mime : (ref.mime ?? 'image/png');
-          const data = typeof value.data === 'string' ? value.data : '';
-          if (data !== '') this.imageCache[key] = 'data:' + mime + ';base64,' + data;
-        } catch (error) {
-          this.imageCache[key] = '';
-        }
+        refs.push(ref);
       }
+    }
+    const pending = refs.map(async (ref) => {
+      const key = sessionId + ':' + ref.attachmentId;
+      try {
+        const value = await this.connection.call<Record<string, string>>('image', { sessionId, attachmentId: ref.attachmentId, preview: true });
+        const mime = typeof value.mime === 'string' ? value.mime : (ref.mime ?? 'image/png');
+        const data = typeof value.data === 'string' ? value.data : '';
+        if (data !== '') this.imageCache[key] = 'data:' + mime + ';base64,' + data;
+      } catch (error) {
+        this.imageCache[key] = '';
+      }
+    });
+    await Promise.all(pending);
+    // 保持缓存上限，避免长时间聊天后内存持续增长
+    const keys = Object.keys(this.imageCache);
+    if (keys.length > 60) {
+      const next: Record<string, string> = {};
+      for (let i = keys.length - 60; i < keys.length; i++) next[keys[i]] = this.imageCache[keys[i]];
+      this.imageCache = next;
+    } else {
+      const copy: Record<string, string> = {};
+      for (let i = 0; i < keys.length; i++) copy[keys[i]] = this.imageCache[keys[i]];
+      this.imageCache = copy;
     }
   }
   private imageUri(item: RelayChatItem): string[] {
@@ -326,6 +403,31 @@ struct RelayIndex {
       if (uri !== undefined && uri !== '') out.push(uri);
     }
     return out;
+  }
+  private imageKey(item: RelayChatItem, index: number): string {
+    const sessionId = this.state.selected?.sessionId ?? '';
+    const refs = itemImages(item);
+    return index < refs.length ? sessionId + ':' + refs[index].attachmentId : '';
+  }
+  private imageUriAt(item: RelayChatItem, index: number): string {
+    const key = this.imageKey(item, index);
+    return key === '' ? '' : (this.imageCache[key] ?? '');
+  }
+  private async retryImage(item: RelayChatItem, index: number): Promise<void> {
+    const key = this.imageKey(item, index);
+    if (key === '') return;
+    const next: Record<string, string> = {};
+    const keys = Object.keys(this.imageCache);
+    for (let i = 0; i < keys.length; i++) {
+      if (keys[i] !== key) next[keys[i]] = this.imageCache[keys[i]];
+    }
+    this.imageCache = next;
+    await this.loadImages([item]);
+  }
+  private async saveZoom(): Promise<void> {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const saved = await saveRelayImage(context, this.zoomUri, 'dsbot-photo-' + Date.now() + '.jpg');
+    if (!saved) this.localError = this.label('图片未保存（未选择位置或写入失败）。', 'The image was not saved (no destination chosen or the write failed).');
   }
   private openNeed(item: RelayNeed): void {
     const target = item.target;
@@ -344,26 +446,63 @@ struct RelayIndex {
   }
   private async resolveApproval(item: RelayNeed, choice: string): Promise<void> {
     if (this.approvalBusy !== '') return;
-    const id = item.key.startsWith('a-') ? item.key.substring(2) : item.key;
+    const id = item.id || (item.key.startsWith('a-') ? item.key.substring(2) : item.key);
     this.approvalBusy = item.key;
     try {
       await this.connection.call('approval-answer', { id, choice });
       await this.model.refresh(true);
     } catch (error) {
       this.localError = error instanceof Error ? error.message : '审批提交失败。';
-    } finally {
-      this.approvalBusy = '';
-    }
+    } finally { this.approvalBusy = ''; }
+  }
+  private async answerQuestion(item: RelayNeed, skip: boolean = false): Promise<void> {
+    if (this.approvalBusy !== '') return;
+    const sessionId = item.sessionId || this.state.selected?.sessionId || '';
+    const questionId = item.questionId || item.id || item.key.substring(2);
+    if (!sessionId || !questionId) return;
+    this.approvalBusy = item.key;
+    try {
+      await this.connection.call('answer-question', { sessionId, questionId, answer: { selected: skip ? [] : [this.needDraft.trim()] } });
+      this.needDraft = '';
+      await this.model.refresh(true);
+    } catch (error) { this.localError = error instanceof Error ? error.message : '问题回答提交失败。'; }
+    finally { this.approvalBusy = ''; }
+  }
+  private appendPhotos(picked: RelayPhoto[]): void {
+    if (picked.length === 0) return;
+    const room = MAX_PHOTOS - this.photos.length;
+    if (room <= 0) { this.localError = '最多选择 8 张图片。'; return; }
+    const accepted = picked.slice(0, room);
+    this.photos = this.photos.concat(accepted);
+    this.photoCount = this.photos.length;
+    if (accepted.length < picked.length) this.localError = '最多选择 8 张图片，超出部分未添加。';
   }
   private async attachPhotos(): Promise<void> {
     try {
-      const picked = await pickRelayPhotos();
-      if (picked.length === 0) return;
-      this.photos = this.photos.concat(picked).slice(0, 9);
-      this.photoCount = this.photos.length;
+      this.appendPhotos(await pickRelayPhotos());
     } catch (error) {
       this.localError = error instanceof Error ? error.message : '无法读取所选图片。';
     }
+  }
+  private async attachCameraPhoto(): Promise<void> {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      this.appendPhotos(await pickRelayPhotoFromCamera(context));
+    } catch (error) {
+      this.localError = error instanceof Error ? error.message : '无法拍照。';
+    }
+  }
+  private async attachFileImages(): Promise<void> {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      this.appendPhotos(await pickRelayImagesFromFiles(context));
+    } catch (error) {
+      this.localError = error instanceof Error ? error.message : '无法读取所选文件。';
+    }
+  }
+  private removePhoto(index: number): void {
+    this.photos = this.photos.filter((_photo, i) => i !== index);
+    this.photoCount = this.photos.length;
   }
   private async submitComposer(): Promise<void> {
     this.latest();
@@ -380,8 +519,7 @@ struct RelayIndex {
     if (this.showNeeds) { this.showNeeds = false; return true; }
     if (this.showSettings) { this.showSettings = false; return true; }
     if (this.showConnectionInfo) { this.showConnectionInfo = false; return true; }
-    if (this.drawerOpen) { this.drawerOpen = false; return true; }
-    if (this.state.screen === 'chat') { this.drawerOpen = true; return true; }
+    if (this.state.screen === 'chat') { this.model.showHome(); return true; }
     return false;
   }
   private scheduleScroll(): void {
@@ -435,6 +573,85 @@ struct RelayIndex {
       .fontColor(this.palette.accent).textAlign(TextAlign.Center)
       .width(size).height(size).backgroundColor(this.palette.hover).borderRadius(size / 2)
   }
+  // A main Bot is marked by its avatar ring, never by a text tag.
+  @Builder private avatarMain(name: string, size: number) {
+    Text(initials(name)).fontSize(size > 40 ? 23 : 17).fontWeight(FontWeight.Medium)
+      .fontColor(this.palette.accent).textAlign(TextAlign.Center)
+      .width(size).height(size).backgroundColor(this.palette.hover).borderRadius(size / 2)
+      .border({ width: 2, color: this.palette.accent })
+  }
+  // The Bot's own picture when the host has one, its character otherwise, and an
+  // initial only when the host has neither.
+  @Builder private botAvatar(item: RelayConversation, size: number) {
+    if (this.avatarCache[item.id] !== undefined && this.avatarCache[item.id] !== '') {
+      Stack() {
+        Image(this.avatarCache[item.id]).width(size).height(size).borderRadius(size / 2).objectFit(ImageFit.Cover)
+        if (item.main === true) {
+          Circle().width(size * 0.36).height(size * 0.36).fill(Color.Transparent)
+            .stroke('#e2a227').strokeWidth(2)
+            .margin({ right: -size * 0.05, bottom: -size * 0.05 })
+            .alignSelf(ItemAlign.End)
+        }
+      }.alignContent(Alignment.BottomEnd)
+    } else if (item.kind === 'agent') {
+      this.avatar('DSH', size)
+    } else if (item.kind !== 'room') {
+      Stack({ alignContent: Alignment.BottomEnd }) {
+        CharacterAvatar({ look: this.lookOf(item), botId: item.id, edge: size, dark: this.dark, main: item.main === true })
+        if (item.main === true) {
+          Text('★').fontSize(size * 0.3).fontColor('#e2a227')
+        }
+      }.width(size).height(size)
+    } else {
+      this.avatar('群', size)
+    }
+  }
+  private lookOf(item: RelayConversation): BotLook {
+    const bot = item as ConversationWithAvatar;
+    return { shape: bot.avatar?.shape ?? '', color: bot.color || '' };
+  }
+  private async loadAvatars(): Promise<void> {
+    for (const item of this.state.conversations) {
+      const ref = (item as ConversationWithAvatar).avatar?.imageRef;
+      if (ref === undefined || ref === '') continue;
+      if (this.avatarCache[item.id] !== undefined) continue;
+      try {
+        const query: AvatarQuery = item.kind === 'room' ? { roomId: item.id } : { botId: item.id };
+        const answer = await this.connection.call<AvatarAnswer>('avatar', query);
+        const image = answer?.image;
+        this.avatarCache[item.id] = (typeof image === 'string' && image !== '') ? image : '';
+      } catch {
+        this.avatarCache[item.id] = '';
+      }
+    }
+  }
+  private chiefConversation(): RelayConversation | undefined {
+    return this.state.conversations.find(item => item.main === true);
+  }
+  private homeRows(): RelayConversation[] {
+    const chief = this.chiefConversation();
+    return visibleConversations(this.state.conversations, this.query, 'all').filter(item => item.id !== chief?.id);
+  }
+  private unreadOf(item: RelayConversation): number {
+    return this.state.noticeUnread[conversationKey(item)] ?? 0;
+  }
+  private homeUnreadCount(): number {
+    let count = 0;
+    for (const item of this.homeRows()) count += this.unreadOf(item);
+    return count;
+  }
+  private jumpToUnread(): void {
+    const rows = this.homeRows();
+    for (let index = 0; index < rows.length; index++) {
+      if (this.unreadOf(rows[index]) > 0) { this.homeScroller.scrollToIndex(index); return; }
+    }
+  }
+  private async addAgent(): Promise<void> {
+    this.localError = '';
+    this.showNewMenu = false;
+    const id = await this.model.addAgent();
+    if (id === '') this.localError = this.state.error || this.label('新建 DSH Agent 失败。', 'Could not create the DSH Agent.');
+  }
   @Builder private statusDot() {
     Row({ space: 5 }) {
       Circle().width(6).height(6).fill(this.state.connected ? this.palette.green : this.palette.muted)
@@ -450,53 +667,114 @@ struct RelayIndex {
   }
   @Builder private conversationRow(item: RelayConversation) {
     Row({ space: 12 }) {
-      this.avatar(item.kind === 'room' ? '群' : item.name, 44)
+      this.botAvatar(item, 44)
       Column({ space: 5 }) {
         Text(item.name).fontSize(16).fontColor(this.palette.ink).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         Text(conversationPreview(item)).fontSize(13).fontColor(item.working ? this.palette.accent : this.palette.secondary)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+      Column({ space: 6 }) {
+        if (item.lastAt) { Text(conversationTime(item.lastAt)).fontSize(12).fontColor(this.palette.muted) }
+        if (this.unreadOf(item) > 0) {
+          Circle().width(10).height(10).fill(this.palette.accent).accessibilityText(this.label('未读', 'Unread'))
+        } else if (item.pinned) {
+          Text('📌').fontSize(12)
+        }
+      }.alignItems(HorizontalAlign.End).justifyContent(FlexAlign.Start)
     }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 12 })
-      .onClick(() => { this.followTail = true; this.newMessages = false; this.drawerOpen = false; this.model.select(item); })
+      .onClick(() => { this.followTail = true; this.newMessages = false; this.model.select(item); })
   }
   @Builder private home() {
-    Column() {
-      Row({ space: 8 }) {
-        Button('≡', { type: ButtonType.Circle }).width(44).height(44).fontSize(22)
-          .backgroundColor(this.palette.card).fontColor(this.palette.ink).accessibilityText('打开侧边栏')
-          .onClick(() => { this.drawerOpen = true; })
-        Text('DS Bot').fontSize(24).fontWeight(FontWeight.Medium).fontColor(this.palette.ink).layoutWeight(1)
-        this.statusDot()
-      }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 8 })
-      this.errorNotice()
-      if (!this.state.connected && this.state.lastDisconnectCode !== '') {
-        Text('连接诊断：' + this.state.lastDisconnectCode).fontSize(12).fontColor(this.palette.secondary)
-          .width('100%').padding({ left: 16, right: 16, top: 8, bottom: 8 })
-          .onClick(() => { this.openComputerConnection(); })
-      }
-      Button('电脑连接').width('100%').height(44).fontSize(14).margin({ left: 16, right: 16, top: 8 })
-        .backgroundColor(this.palette.sidebar).fontColor(this.palette.ink)
-        .onClick(() => { this.openComputerConnection(); })
-      if (!this.state.selected) {
-        if (this.state.conversations.length > 0) {
-          Column({ space: 12 }) {
-            Text('请从侧边栏选择会话').fontSize(16).fontColor(this.palette.secondary)
-          }.width('100%').padding({ top: 64, bottom: 64 }).alignItems(HorizontalAlign.Center)
+    Stack({ alignContent: Alignment.TopEnd }) {
+      Column() {
+        Row({ space: 8 }) {
+          AppIconButton({ iconName: 'settings', caption: this.label('打开设置', 'Open settings'), edge: 44, glyphSize: 21, fillColor: this.palette.card, lineColor: this.palette.line, ink: this.palette.ink, onTap: () => { this.openSettings('hub'); } })
+          Blank()
+          Text('DS Bot').fontSize(20).fontWeight(FontWeight.Bold).fontColor(this.palette.ink).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Blank()
+          AppIconButton({ iconName: 'search', caption: this.label('搜索会话', 'Search conversations'), edge: 44, glyphSize: 21, fillColor: this.palette.card, lineColor: this.palette.line, ink: this.palette.ink, onTap: () => { this.searching = !this.searching; if (!this.searching) this.query = ''; } })
+          AppIconButton({ iconName: 'plus', caption: this.label('新建', 'New'), edge: 44, glyphSize: 26, fillColor: this.palette.card, lineColor: this.palette.line, ink: this.palette.ink, onTap: () => { this.showNewMenu = !this.showNewMenu; } })
+        }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 8 })
+        if (this.searching) {
+          Row() {
+            TextInput({ text: this.query, placeholder: this.label('搜索会话', 'Search conversations') }).height(44).fontSize(15)
+              .fontColor(this.palette.ink).placeholderColor(this.palette.muted).backgroundColor(this.palette.sidebar).borderRadius(10)
+              .layoutWeight(1).onChange((value: string) => { this.query = value; })
+          }.width('100%').padding({ left: 16, right: 16, bottom: 8 })
+        }
+        this.errorNotice()
+        Button(needsEntryText(this.label('需要处理 · {n} 项', 'Needs you · {n}'), this.state.needs.length))
+          .width('100%').height(42).fontSize(14).fontColor(this.palette.accentInk).backgroundColor(this.palette.accent)
+          .margin({ left: 16, right: 16, top: 8, bottom: 4 })
+          .accessibilityText(needsEntryText(this.label('打开需要处理列表，共 {n} 项', 'Open needs list, {n} items'), this.state.needs.length))
+          .onClick(() => { this.showNeeds = true; })
+        if (!this.state.connected && this.state.lastDisconnectCode !== '') {
+          Text('连接诊断：' + this.state.lastDisconnectCode).fontSize(12).fontColor(this.palette.secondary)
+            .width('100%').padding({ left: 16, right: 16, top: 8, bottom: 8 })
+            .onClick(() => { this.openComputerConnection(); })
+        }
+        if (this.homeScrolled && this.homeUnreadCount() > 0) {
+          Button(this.label('{n} 个未读 ↑', '{n} unread ↑').replace('{n}', String(this.homeUnreadCount())))
+            .height(34).fontSize(13).fontColor(this.palette.accentInk).backgroundColor(this.palette.accent)
+            .borderRadius(17).margin({ top: 4, bottom: 4 }).onClick(() => { this.jumpToUnread(); })
+        }
+        if (this.query.trim() === '' && this.chiefConversation() !== undefined) {
+          Column({ space: 6 }) {
+            this.botAvatar(this.chiefConversation() as RelayConversation, 100)
+            Text(this.chiefConversation()?.name ?? '').fontSize(16).fontColor(this.palette.muted)
+          }
+          .width('100%').padding({ top: 4, bottom: 8 }).alignItems(HorizontalAlign.Center)
+          .onClick(() => { const chief = this.chiefConversation(); if (chief !== undefined) this.model.select(chief); })
+        }
+        if (this.homeRows().length > 0) {
+          List({ scroller: this.homeScroller }) {
+            ForEach(this.homeRows(), (item: RelayConversation) => {
+              ListItem() { this.conversationRow(item) }
+            }, (item: RelayConversation) => conversationKey(item) + ':' + String(this.unreadOf(item)))
+          }.width('100%').layoutWeight(1).scrollBar(BarState.Off)
+            .onScrollIndex((start: number) => { this.homeScrolled = start > 0; })
         } else {
           Column({ space: 12 }) {
-            this.avatar('DS', 56)
-            Text('点侧边栏的＋新建').fontSize(16).fontColor(this.palette.secondary)
-          }.width('100%').padding({ top: 64, bottom: 64 }).alignItems(HorizontalAlign.Center)
+            Text(this.label('DS', 'DS')).fontSize(24).fontWeight(FontWeight.Medium).fontColor(this.palette.accent)
+            Text(this.label('还没有会话', 'No conversations yet')).fontSize(16).fontColor(this.palette.secondary)
+            Button(this.label('新建 Bot', 'New Bot')).height(44).fontSize(15)
+              .backgroundColor(this.palette.accent).fontColor(this.palette.accentInk)
+              .onClick(() => { this.openSettings('newbot'); })
+            Button(this.label('新建 DSH Agent', 'New DSH Agent')).height(44).fontSize(15)
+              .backgroundColor(this.palette.sidebar).fontColor(this.palette.ink)
+              .onClick(() => { void this.addAgent(); })
+            Button(this.label('重新连接', 'Reconnect')).height(44).fontSize(15)
+              .backgroundColor(this.palette.sidebar).fontColor(this.palette.ink)
+              .onClick(() => { void this.model.refresh(true); })
+          }.width('100%').padding({ top: 48, bottom: 48 }).alignItems(HorizontalAlign.Center)
         }
+      }.width('100%').height('100%').backgroundColor(this.palette.main)
+      if (this.showNewMenu) {
+        Column() {
+          Column({ space: 4 }) {
+            Button(this.label('新建 Bot', 'New Bot')).width('100%').height(48).fontSize(16).backgroundColor(this.palette.card).fontColor(this.palette.ink)
+              .onClick(() => { this.showNewMenu = false; this.openSettings('newbot'); })
+            Button(this.label('新建群聊', 'New group')).width('100%').height(48).fontSize(16).backgroundColor(this.palette.card).fontColor(this.palette.ink)
+              .onClick(() => { this.showNewMenu = false; this.openSettings('newgroup'); })
+            Button(this.label('新建 DSH Agent', 'New DSH Agent')).width('100%').height(48).fontSize(16).backgroundColor(this.palette.card).fontColor(this.palette.ink)
+              .onClick(() => { void this.addAgent(); })
+          }
+          .width(220).padding(8).backgroundColor(this.palette.card).borderRadius(16)
+          .shadow({ radius: 24, color: '#66000000', offsetY: 8 })
+          .margin({ top: 92, right: 16 })
+        }
+        .width('100%').height('100%').alignItems(HorizontalAlign.End)
+        .backgroundColor('#55000000')
+        .onClick(() => { this.showNewMenu = false; })
       }
     }.width('100%').height('100%').backgroundColor(this.palette.main)
   }
   @Builder private chatHeader() {
     Row({ space: 8 }) {
-      Button('≡', { type: ButtonType.Circle }).width(44).height(44).fontSize(22)
-        .backgroundColor(this.palette.card).fontColor(this.palette.ink).accessibilityText('打开侧边栏')
-        .onClick(() => { this.drawerOpen = true; })
-      this.avatar(this.state.selected?.kind === 'room' ? '群' : (this.state.selected?.name ?? 'Bot'), 36)
+      Button('←').width(44).height(44).fontSize(22)
+        .backgroundColor(this.palette.card).fontColor(this.palette.ink).accessibilityText('返回首页')
+        .onClick(() => { this.model.showHome(); })
+      if (this.state.selected) { this.botAvatar(this.state.selected, 36) }
       Column({ space: 3 }) {
         Text(this.state.selected?.name ?? '').fontSize(17).fontWeight(FontWeight.Medium).fontColor(this.palette.ink)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -508,6 +786,18 @@ struct RelayIndex {
       if (this.state.refreshing || this.state.busy || this.state.reconnecting) { LoadingProgress().width(16).height(16).color(this.palette.accent) }
     }.width('100%').padding({ left: 12, right: 12, top: 8, bottom: 10 }).backgroundColor(this.palette.main)
   }
+  private isZh(): boolean { return this.label('zh', 'en') === 'zh'; }
+  private eventBotName(item: RelayChatItem): string {
+    const id = item.botId ?? '';
+    if (id !== '') {
+      for (const conversation of this.state.conversations) {
+        if (conversation.id === id || conversation.sessionId === id || conversation.agentId === id) {
+          if (conversation.name !== '') return conversation.name;
+        }
+      }
+    }
+    return item.name ?? '';
+  }
   @Builder private message(item: RelayChatItem, index: number) {
     if (item.kind === 'steps') {
       Column({ space: 8 }) {
@@ -518,6 +808,17 @@ struct RelayIndex {
           Text(rowText(item)).fontSize(14).fontColor(this.palette.secondary).copyOption(CopyOptions.LocalDevice)
         }
       }.alignItems(HorizontalAlign.Start).width('100%').padding({ top: 4, bottom: 4 })
+    } else if (isSystemChatItem(item)) {
+      // Bot-to-bot messages (desktop EventLine), room round events and cards without
+      // chat text render as a muted system line instead of an empty bubble.
+      Column({ space: 3 }) {
+        Text(systemLineText(item, this.isZh(), (value: RelayChatItem) => this.eventBotName(value)))
+          .fontSize(12).fontColor(this.palette.muted).textAlign(TextAlign.Center)
+          .maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+          .padding({ left: 16, right: 16, top: 2, bottom: 2 })
+          .copyOption(CopyOptions.LocalDevice)
+        if (item.time) { Text(conversationTime(item.time)).fontSize(10).fontColor(this.palette.muted) }
+      }.width('100%').alignItems(HorizontalAlign.Center).padding({ top: 4, bottom: 4 })
     } else {
       Row() {
         if (item.kind === 'user') { Blank() }
@@ -526,16 +827,30 @@ struct RelayIndex {
             Text(item.name || this.state.conversations.find(value => value.id === item.botId)?.name || 'Bot')
               .fontSize(12).fontColor(this.palette.secondary)
           }
-          Text(rowText(item)).fontSize(16).fontColor(item.kind === 'user' ? this.palette.userInk : this.palette.ink)
-            .copyOption(CopyOptions.LocalDevice)
-            .padding({ left: 13, right: 13, top: 10, bottom: 10 })
-            .backgroundColor(item.kind === 'user' ? this.palette.user : this.palette.bubble).borderRadius(18)
+          if (rowText(item) !== '') {
+            Text(rowText(item)).fontSize(16).fontColor(item.kind === 'user' ? this.palette.userInk : this.palette.ink)
+              .copyOption(CopyOptions.LocalDevice)
+              .padding({ left: 13, right: 13, top: 10, bottom: 10 })
+              .backgroundColor(item.kind === 'user' ? this.palette.user : this.palette.bubble).borderRadius(18)
+          }
           if (itemImages(item).length > 0) {
             Flex({ wrap: FlexWrap.Wrap }) {
-              ForEach(this.imageUri(item), (uri: string, index: number) => {
-                Image(uri).width(112).height(112).borderRadius(10).objectFit(ImageFit.Cover)
-                  .onClick(() => { this.zoomUri = uri; })
-              }, (uri: string, index: number) => uri + index)
+              ForEach(itemImages(item), (ref: RelayImageRef, index: number) => {
+                Column() {
+                  if (this.imageUriAt(item, index) !== '') {
+                    Image(this.imageUriAt(item, index)).width('92%').height('auto').borderRadius(10).objectFit(ImageFit.Contain)
+                      .onClick(() => { this.zoomUri = this.imageUriAt(item, index); })
+                  } else if (this.imageCache[this.imageKey(item, index)] === '') {
+                    Row({ space: 8 }) {
+                      Text(this.label('图片加载失败', 'Image failed to load')).fontSize(12).fontColor(this.palette.secondary)
+                      Button(this.label('重试', 'Retry')).height(28).fontSize(12).backgroundColor(this.palette.card).fontColor(this.palette.accent)
+                        .onClick(() => { void this.retryImage(item, index); })
+                    }.padding(8).backgroundColor(this.palette.sidebar).borderRadius(8)
+                  } else {
+                    Text(this.label('图片加载中…', 'Loading image…')).fontSize(12).fontColor(this.palette.muted).padding(8)
+                  }
+                }
+              }, (ref: RelayImageRef, index: number) => ref.attachmentId + ':' + index)
             }.width('100%').constraintSize({ maxWidth: '100%' })
           }
           if (item.time) { Text(conversationTime(item.time)).fontSize(11).fontColor(this.palette.muted) }
@@ -545,8 +860,33 @@ struct RelayIndex {
       }.width('100%')
     }
   }
+  @Builder private inlineNeeds() {
+    ForEach(this.state.needs.filter((item: RelayNeed) => !item.target || item.target.id === this.state.selected?.id || item.target.id === this.state.selected?.sessionId), (item: RelayNeed) => {
+      Column({ space: 8 }) {
+        if (item.type === 'approval') {
+          Text(item.toolName || '').fontSize(14).fontWeight(FontWeight.Medium).fontColor(this.palette.ink).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(item.reason || '').fontSize(13).fontColor(this.palette.secondary).maxLines(4).textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (item.input && item.input !== '') Text(item.input).fontSize(12).fontColor(this.palette.ink).backgroundColor(this.palette.sidebar).padding(8).maxLines(6).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Row({ space: 8 }) {
+            Button(this.label('允许一次', 'Allow once')).enabled(this.approvalBusy === '').onClick(() => { this.resolveApproval(item, 'allow'); })
+            Button(this.label('拒绝', 'Reject')).enabled(this.approvalBusy === '').onClick(() => { this.resolveApproval(item, 'reject'); })
+          }
+        } else if (item.type === 'question') {
+          Text(item.summary).fontSize(14).fontColor(this.palette.ink).maxLines(4).textOverflow({ overflow: TextOverflow.Ellipsis })
+          TextInput({ text: this.needDraft, placeholder: this.label('输入回答', 'Type an answer') }).onChange((value: string) => { this.needDraft = value; }).enabled(this.approvalBusy === '')
+          Row({ space: 8 }) {
+            Button(this.label('提交', 'Submit')).enabled(this.approvalBusy === '' && this.needDraft.trim() !== '').onClick(() => { this.answerQuestion(item); })
+            Button(this.label('跳过', 'Skip')).enabled(this.approvalBusy === '').onClick(() => { this.answerQuestion(item, true); })
+          }
+        } else {
+          Text(item.summary).fontSize(14).fontColor(this.palette.ink).maxLines(4).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+      }.width('100%').padding(12).backgroundColor(this.palette.card).borderRadius(12)
+    }, (item: RelayNeed) => item.key)
+  }
   @Builder private composer() {
     Column({ space: 8 }) {
+      if (this.state.screen === 'chat' && this.state.needs.length > 0) { this.inlineNeeds() }
       if (this.state.pending) {
         Row({ space: 10 }) {
           Text(this.state.pendingForCurrent ? '上次发送结果待确认，原消息已保留。' : '其他会话有一条消息待确认。')
@@ -557,18 +897,38 @@ struct RelayIndex {
             .onClick(() => { if (this.state.pendingForCurrent) this.model.retry(); else this.model.openPending(); })
         }.width('100%')
       }
+      if (this.showAttachMenu && !this.state.pendingForCurrent && !this.state.busy) {
+        Row({ space: 8 }) {
+          Button(this.label('相册', 'Gallery')).height(34).fontSize(13).backgroundColor(this.palette.sidebar).fontColor(this.palette.ink)
+            .onClick(() => { this.showAttachMenu = false; void this.attachPhotos(); })
+          Button(this.label('拍照', 'Camera')).height(34).fontSize(13).backgroundColor(this.palette.sidebar).fontColor(this.palette.ink)
+            .onClick(() => { this.showAttachMenu = false; void this.attachCameraPhoto(); })
+          Button(this.label('文件', 'File')).height(34).fontSize(13).backgroundColor(this.palette.sidebar).fontColor(this.palette.ink)
+            .onClick(() => { this.showAttachMenu = false; void this.attachFileImages(); })
+        }.width('100%').justifyContent(FlexAlign.Start)
+      }
       if (this.photoCount > 0) {
         Row({ space: 8 }) {
           Text('已选 ' + this.photoCount + ' 张图片').fontSize(13).fontColor(this.palette.secondary).layoutWeight(1)
           Button('清除').height(32).fontSize(13).fontColor(this.palette.accent).backgroundColor(this.palette.sidebar)
             .onClick(() => { this.photos = []; this.photoCount = 0; })
         }.width('100%')
+        Flex({ wrap: FlexWrap.Wrap }) {
+          ForEach(this.photos, (photo: RelayPhoto, index: number) => {
+            Stack({ alignContent: Alignment.TopEnd }) {
+              Image('data:' + photo.mediaType + ';base64,' + photo.data).width(72).height(72).borderRadius(8).objectFit(ImageFit.Cover)
+                .onClick(() => { this.zoomUri = 'data:' + photo.mediaType + ';base64,' + photo.data; })
+              Button('×').width(20).height(20).fontSize(13).backgroundColor('#66000000').fontColor('#ffffff')
+                .onClick(() => { this.removePhoto(index); })
+            }.margin(4)
+          }, (photo: RelayPhoto, index: number) => photo.name + index)
+        }.width('100%')
       }
       Row({ space: 8 }) {
         Button('＋', { type: ButtonType.Circle }).width(44).height(44).fontSize(24)
           .backgroundColor(this.palette.sidebar).fontColor(this.palette.ink).accessibilityText('添加图片')
           .enabled(!this.state.pendingForCurrent && !this.state.busy)
-          .onClick(() => { this.attachPhotos(); })
+          .onClick(() => { this.showAttachMenu = !this.showAttachMenu; })
         TextArea({ text: this.state.draft, placeholder: '发消息给 ' + (this.state.selected?.name ?? '机器人') })
           .fontSize(16).fontColor(this.palette.ink).placeholderColor(this.palette.muted)
           .backgroundColor(this.palette.card).layoutWeight(1).maxLength(100000).maxLines(5)
@@ -577,15 +937,25 @@ struct RelayIndex {
           .onChange((value: string) => { this.model.setDraft(value); })
           .onFocus(() => { this.latest(); })
           .accessibilityText('消息输入框')
-        Button(this.state.running && !this.state.draft.trim() && this.photoCount === 0 && !this.state.pending ? '■' : '↑', { type: ButtonType.Circle })
-          .width(44).height(44).fontSize(23).fontWeight(FontWeight.Medium)
-          .fontColor(this.palette.accentInk).backgroundColor(this.palette.accent)
-          .enabled(this.state.connected && !this.state.busy && !this.state.pending && (this.state.draft.trim().length > 0 || this.photoCount > 0 || this.state.running))
-          .accessibilityText(this.state.running && !this.state.draft.trim() && this.photoCount === 0 ? '停止回复' : '发送消息')
-          .onClick(() => { this.submitComposer(); })
-      }.alignItems(VerticalAlign.Bottom).padding(8).width('100%').borderRadius(22)
+        if (this.state.running) {
+          // One compact row: the stop control takes the send button's slot while replying.
+          Button('■', { type: ButtonType.Circle })
+            .width(40).height(40).fontSize(20)
+            .fontColor(this.palette.accentInk).backgroundColor(this.palette.danger)
+            .enabled(this.state.connected && !this.state.busy && !this.state.pending)
+            .accessibilityText('停止回复')
+            .onClick(() => { this.model.stop(); })
+        } else {
+          Button('↑', { type: ButtonType.Circle })
+            .width(40).height(40).fontSize(21).fontWeight(FontWeight.Medium)
+            .fontColor(this.palette.accentInk).backgroundColor(this.palette.accent)
+            .enabled(this.state.connected && !this.state.busy && !this.state.pending && (this.state.draft.trim().length > 0 || this.photoCount > 0))
+            .accessibilityText('发送消息')
+            .onClick(() => { this.submitComposer(); })
+        }
+      }.alignItems(VerticalAlign.Center).padding({ left: 6, right: 6, top: 6, bottom: 6 }).width('100%').borderRadius(22)
         .backgroundColor(this.palette.card).border({ width: 0.5, color: this.palette.line })
-    }.padding({ left: 12, right: 12, top: 8, bottom: 12 }).width('100%').backgroundColor(this.palette.main)
+    }.padding({ left: 12, right: 12, top: 8, bottom: 8 }).width('100%').backgroundColor(this.palette.main)
   }
   @Builder private chat() {
     Column() {
@@ -606,7 +976,7 @@ struct RelayIndex {
           if (this.state.items.length === 0) {
             ListItem() {
               Column({ space: 12 }) {
-                this.avatar(this.state.selected?.name ?? '机器人', 56)
+                if (this.state.selected) { this.botAvatar(this.state.selected, 56) }
                 Text(this.state.busy ? '正在读取消息…' : '开始和 ' + (this.state.selected?.name ?? '机器人') + ' 对话')
                   .fontSize(16).fontColor(this.palette.secondary)
               }.width('100%').padding({ top: 64, bottom: 64 })
@@ -765,6 +1135,12 @@ struct RelayIndex {
           .onClick(() => { this.showNeeds = false; })
         Text(this.label('需要你', 'Needs you')).fontSize(20).fontWeight(FontWeight.Medium).fontColor(this.palette.ink).layoutWeight(1)
       }.width('100%').padding({ left: 12, right: 16, top: 10, bottom: 10 })
+      if (this.state.needs.length === 0) {
+        Column({ space: 8 }) {
+          Text(this.label('没有待处理的事项', 'Nothing needs you right now')).fontSize(16).fontColor(this.palette.secondary)
+          Text(this.label('工具审批和问题会显示在这里。', 'Tool approvals and questions appear here.')).fontSize(13).fontColor(this.palette.muted)
+        }.width('100%').padding({ top: 48, left: 24, right: 24 }).alignItems(HorizontalAlign.Center)
+      }
       List() {
         ForEach(this.state.needs, (item: RelayNeed) => {
           ListItem() {
@@ -792,60 +1168,6 @@ struct RelayIndex {
       }.layoutWeight(1).width('100%')
     }.width('100%').height('100%').backgroundColor(this.palette.main)
   }
-  @Builder private drawer() {
-    Row() {
-      Column({ space: 0 }) {
-        Text('DS Bot').fontSize(22).fontWeight(FontWeight.Bold).fontColor(this.palette.ink)
-          .width('100%').padding({ left: 16, right: 12, top: 20, bottom: 8 })
-        Row({ space: 8 }) {
-          TextInput({ text: this.drawerQuery, placeholder: this.label('搜索会话', 'Search') }).height(44).fontSize(15)
-            .fontColor(this.palette.ink).placeholderColor(this.palette.muted).backgroundColor(this.palette.sidebar).borderRadius(10)
-            .layoutWeight(1).onChange((value: string) => { this.drawerQuery = value; })
-          Button('＋', { type: ButtonType.Circle }).width(44).height(44).fontSize(22)
-            .backgroundColor(this.palette.accent).fontColor(this.palette.accentInk).accessibilityText(this.label('新建', 'New'))
-            .onClick(() => { this.showNewMenu = !this.showNewMenu; })
-        }.width('100%').padding({ left: 12, right: 12, bottom: 8 })
-        if (this.showNewMenu) {
-          Column({ space: 2 }) {
-            Button(this.label('新建 Bot', 'New Bot')).width('100%').height(48).fontSize(16).backgroundColor(this.palette.sidebar).fontColor(this.palette.ink)
-              .onClick(() => { this.openSettings('newbot'); })
-            Button(this.label('新建群聊', 'New group')).width('100%').height(48).fontSize(16).backgroundColor(this.palette.sidebar).fontColor(this.palette.ink)
-              .onClick(() => { this.openSettings('newgroup'); })
-          }.width('100%').padding({ left: 12, right: 12, bottom: 8 })
-        }
-        if (this.state.needs.length > 0) {
-          Row({ space: 8 }) {
-            Text(this.label('需要你', 'Needs you')).fontSize(16).fontColor(this.palette.accent).layoutWeight(1)
-            Text(String(this.state.needs.length)).fontSize(13).fontColor(this.palette.accentInk)
-              .backgroundColor(this.palette.accent).borderRadius(10).padding({ left: 8, right: 8, top: 2, bottom: 2 })
-          }.width('100%').height(48).padding({ left: 16, right: 16 })
-            .onClick(() => { this.drawerOpen = false; this.showNeeds = true; })
-        }
-        List() {
-          ForEach(visibleConversations(this.state.conversations, this.drawerQuery, 'all'), (item: RelayConversation) => {
-            ListItem() { this.conversationRow(item) }
-          }, (item: RelayConversation) => conversationKey(item))
-        }.layoutWeight(1).width('100%').scrollBar(BarState.Off)
-        Row({ space: 8 }) {
-          Text(this.label('设置', 'Settings')).fontSize(16).fontColor(this.palette.ink).layoutWeight(1)
-        }.width('100%').height(52).padding({ left: 16, right: 16 })
-          .onClick(() => { this.openSettings('hub'); })
-      }
-      .width('82%')
-      .height('100%')
-      .backgroundColor(this.palette.card)
-      Column() {
-        Blank().width('100%').height('100%')
-      }
-      .layoutWeight(1)
-      .height('100%')
-      .backgroundColor('#99000000')
-      .accessibilityText('关闭侧边栏')
-      .onClick(() => { this.drawerOpen = false; this.showNewMenu = false; })
-    }
-    .width('100%')
-    .height('100%')
-  }
   build() {
     Stack() {
       if (this.showNeeds) {
@@ -853,11 +1175,9 @@ struct RelayIndex {
       } else if (this.showAccount) {
         this.accountPage()
       } else if (this.showSettings) {
-        SettingsPanel({ connection: this.connection, palette: this.palette, initialPage: this.settingsInitialPage, initialBotId: this.settingsBotId, roomTitle: this.roomTitle, roomId: this.roomId, roomMembers: this.roomMembers, phoneTheme: this.phoneTheme, phoneLang: this.phoneLang, phoneNotify: this.phoneNotify, onPhoneChange: (theme: string, lang: string, notify: boolean) => { this.savePhone(theme, lang, notify); }, onManageComputer: () => { this.openComputerConnection(); }, onOpenAccount: () => { this.openAccount(); }, accountLabel: this.accountLabel, onClose: () => { this.showSettings = false; }, onCreated: () => { this.showSettings = false; this.drawerOpen = true; this.drawerQuery = ''; void this.model.refresh(true); } })
+        SettingsPanel({ connection: this.connection, palette: this.palette, initialPage: this.settingsInitialPage, initialBotId: this.settingsBotId, roomTitle: this.roomTitle, roomId: this.roomId, roomMembers: this.roomMembers, phoneTheme: this.phoneTheme, phoneLang: this.phoneLang, phoneNotify: this.phoneNotify, onPhoneChange: (theme: string, lang: string, notify: boolean) => { this.savePhone(theme, lang, notify); }, onManageComputer: () => { this.openComputerConnection(); }, onOpenAccount: () => { this.openAccount(); }, accountLabel: this.accountLabel, onClose: () => { this.showSettings = false; void this.model.refresh(true); }, onCreated: () => { this.showSettings = false; void this.model.refresh(true); } })
       } else if (this.showConnectionInfo) {
         this.connectionInfo()
-      } else if (this.drawerOpen) {
-        this.drawer()
       } else if (this.state.screen === 'chat' && this.state.selected) {
         this.chat()
       } else if (this.state.hostName || this.state.connected) {
@@ -868,12 +1188,16 @@ struct RelayIndex {
       if (this.zoomUri !== '') {
         Column() {
           Image(this.zoomUri).width('92%').objectFit(ImageFit.Contain).borderRadius(12)
-          Button(this.label('关闭', 'Close')).height(40).fontSize(15).margin({ top: 16 })
-            .backgroundColor(this.palette.card).fontColor(this.palette.ink)
-            .onClick(() => { this.zoomUri = ''; })
+          Row({ space: 10 }) {
+            Button(this.label('保存图片', 'Save image')).height(40).fontSize(15).margin({ top: 16 })
+              .backgroundColor(this.palette.accent).fontColor(this.palette.accentInk)
+              .onClick(() => { void this.saveZoom(); })
+            Button(this.label('关闭', 'Close')).height(40).fontSize(15).margin({ top: 16 })
+              .backgroundColor(this.palette.card).fontColor(this.palette.ink)
+              .onClick(() => { this.zoomUri = ''; })
+          }
         }.width('100%').height('100%').justifyContent(FlexAlign.Center)
           .backgroundColor('#cc000000')
-          .onClick(() => { this.zoomUri = ''; })
       }
     }.width('100%').height('100%').backgroundColor(this.palette.main)
   }

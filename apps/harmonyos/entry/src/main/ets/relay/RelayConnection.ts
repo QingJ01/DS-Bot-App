@@ -2,7 +2,7 @@ import { RelayTransport, SecureTransport, RpcClient, generateKeyPair, deviceIdFo
 import type { RelayIdentity, PairOffer, LinkSocket } from './native-link';
 
 export interface SavedRelayHost { server: string; hostDeviceId: string; hostKey: string; name: string; }
-export interface RelayHello { api: number; apiMin?: number; capabilities?: string[]; version?: string; }
+export interface RelayHello { api: number; apiMin?: number; capabilities?: string[]; version?: string; boot?: string; seq?: number; }
 export interface BotResult<T> { ok: boolean; value?: T; error?: { code?: string; message?: string }; }
 export interface LinkCloseDiagnostic { code:string; nativeCode?:string; closeCode?:number; }
 export interface RelayFeed { event: string; data: Object; seq?: number; }

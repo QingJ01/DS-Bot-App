@@ -1,5 +1,5 @@
 import { RelayConnection, createRelayIdentity, parsePhoneOffer } from './RelayConnection';
-import type { SavedRelayHost } from './RelayConnection';
+import type { SavedRelayHost, RelayHello } from './RelayConnection';
 import type { RelayIdentity } from './native-link';
 import type { RelayStateStore, RelayPending } from './RelayStore';
 import { conversationKey, mergeChatItems } from './Presentation';
@@ -9,33 +9,43 @@ export interface RelayCloudAuth { mode(server:string):Promise<'off'|'optional'|'
 
 export interface RelayConversation {
  id:string; name:string; kind:string; sessionId?:string; preview?:string; role?:string;
- lastAt?:number; pinned?:boolean; main?:boolean; working?:boolean; members?:string[];
+ lastAt?:number; pinned?:boolean; main?:boolean; working?:boolean; members?:string[]; agentId?:string;
 }
-export interface RelayNeed { key:string; summary:string; target?:{id:string; kind:'bot'|'room'}; }
+export interface RelayNotice { seq:number; time?:number; kind:string; text?:string; botId?:string; roomId?:string; name?:string; title?:string; sessionId?:string; }
+export interface RelayNeed {
+ key:string; summary:string; target?:{id:string; kind:'bot'|'room'};
+ type?:'approval'|'question'|'view'; id?:string; sessionId?:string; questionId?:string; viewId?:string;
+ toolName?:string; reason?:string; input?:string; options?:string[]; multiSelect?:boolean;
+}
 export interface RelayImageRef { attachmentId:string; mime?:string; name?:string; }
-export interface RelayChatItem { id?:string; kind:string; text?:string; texts?:string[]; time?:number; seq?:number; turn?:number; name?:string; botId?:string; event?:string; sessionId?:string; tools?:{name:string;label?:string}[]; imageRefs?:RelayImageRef[]; images?:number; }
+export interface RelayChatQuestion { question?:string; detail?:string; options?:string[]; multiSelect?:boolean; }
+export interface RelayChatFile { name?:string; }
+export interface RelayChatReply { text?:string; name?:string; kind?:string; }
+export interface RelayChatItem { id?:string; kind:string; text?:string; texts?:string[]; time?:number; seq?:number; turn?:number; name?:string; botId?:string; event?:string; sessionId?:string; role?:string; roomId?:string; title?:string; question?:RelayChatQuestion; files?:RelayChatFile[]; reply?:RelayChatReply; tools?:{name:string;label?:string}[]; imageRefs?:RelayImageRef[]; images?:number; }
 export interface RelayChatPage { sessionId?:string; items:RelayChatItem[]; cursor?:Object|null; }
 export interface RelayViewState {
  ready:boolean; busy:boolean; refreshing:boolean; connected:boolean; running:boolean; reconnecting:boolean; connectionCode:string; connectionStage:string; lastDisconnectCode:string;
  screen:'home'|'chat'; status:string; error:string; hostName:string;
  conversations:RelayConversation[]; selected:RelayConversation|undefined;
  items:RelayChatItem[]; cursor:Object|null; draft:string; pending:boolean; pendingForCurrent:boolean; storageUnreadable:boolean;
- needs:RelayNeed[];
+ needs:RelayNeed[]; notices:RelayNotice[]; noticeUnread:Record<string,number>; noticeUnreadTotal:number;
 }
 interface TeamMember { id:string; name:string; sessionId?:string; hidden?:boolean; preview?:string; role?:string; lastAt?:number; pinned?:boolean; members?:string[]; }
 interface TeamWork { bots?:Record<string,{roomId?:string}>; rooms?:Record<string,Object[]>; }
-interface TeamView { bots:TeamMember[]; rooms?:TeamMember[]; mainBotIds?:string[]; mainBotId?:string; work?:TeamWork; }
-export function initialRelayView():RelayViewState{return{ready:false,busy:false,refreshing:false,connected:false,running:false,reconnecting:false,connectionCode:'',connectionStage:'',lastDisconnectCode:'',screen:'home',status:'扫描电脑端「连接 → 手机」的二维码开始配对。',error:'',hostName:'',conversations:[],selected:undefined,items:[],cursor:null,draft:'',pending:false,pendingForCurrent:false,storageUnreadable:false,needs:[]};}
+interface TeamAgent { id:string; name?:string; sessions?:string[]; pinned?:boolean; hidden?:boolean; }
+interface TeamView { bots:TeamMember[]; rooms?:TeamMember[]; agents?:TeamAgent[]; mainBotIds?:string[]; mainBotId?:string; work?:TeamWork; }
+export function initialRelayView():RelayViewState{return{ready:false,busy:false,refreshing:false,connected:false,running:false,reconnecting:false,connectionCode:'',connectionStage:'',lastDisconnectCode:'',screen:'home',status:'扫描电脑端「连接 → 手机」的二维码开始配对。',error:'',hostName:'',conversations:[],selected:undefined,items:[],cursor:null,draft:'',pending:false,pendingForCurrent:false,storageUnreadable:false,needs:[],notices:[],noticeUnread:{},noticeUnreadTotal:0};}
 
 function teamRecord(value:Object|undefined):Record<string,Object>{return value&&typeof value==='object'?value as Record<string,Object>:{};}
 export function needsFromTeam(value:Object|undefined):RelayNeed[]{
- const team=teamRecord(value);const inbox=teamRecord(team.inbox);const listed=Array.isArray(inbox.items)?inbox.items as Object[]:undefined;
- if(listed){const out:RelayNeed[]=[];listed.forEach(entry=>{const item=teamRecord(entry);const group=String(item.group??'');const id=String(item.id??'');if(!id||(group!=='decide'&&group!=='fix'&&group!=='suggest'))return;const kind=(item.kind==='room'?'room':'bot') as 'bot'|'room';const tid=String(item.botId??item.roomId??item.id);out.push({key:id,summary:String(item.text??item.kind??'待处理'),target:{id:tid,kind}});});return out;}
- const out:RelayNeed[]=[];const questions=teamRecord(team.questions);
- Object.keys(questions).forEach(session=>{const question=teamRecord(questions[session] as Object);const text=String(question.question??'');if(text)out.push({key:'q-'+String(question.id??session),summary:text,target:{id:String(question.botId??session),kind:'bot'}});});
- const approvals=Array.isArray(teamRecord(team.work).approvals)?teamRecord(team.work).approvals as Object[]:[];
- approvals.forEach(entry=>{const approval=teamRecord(entry);if(approval.answerable===false)return;const id=String(approval.id??'');if(!id)return;const parts=[approval.taskTitle,approval.tool,approval.reason].map(part=>typeof part==='string'?part:'').filter(part=>part!=='');out.push({key:'a-'+id,summary:parts.join(' · ')||'待审批',target:{id:String(approval.botId),kind:'bot'}});});
- return out;
+  const team=teamRecord(value);const inbox=teamRecord(team.inbox);const listed=Array.isArray(inbox.items)?inbox.items as Object[]:[];
+  const out:RelayNeed[]=[];const seen=new Set<string>();
+  listed.forEach(entry=>{const item=teamRecord(entry);const group=String(item.group??'');const id=String(item.id??'');if(!id||(group!=='decide'&&group!=='fix'&&group!=='suggest'))return;const kind=(item.kind==='room'?'room':'bot') as 'bot'|'room';const tid=String(item.botId??item.roomId??item.id);const key='inbox-'+id;if(seen.has(key))return;seen.add(key);out.push({key,summary:String(item.text??item.kind??'待处理'),target:{id:tid,kind}});});
+  const questions=teamRecord(team.questions);
+  Object.keys(questions).forEach(session=>{const question=teamRecord(questions[session] as Object);const text=String(question.question??question.prompt??question.text??'');if(text){const key='q-'+String(question.id??session);if(seen.has(key))return;seen.add(key);out.push({key,type:'question',id:String(question.id??''),sessionId:String(question.sessionId??session),questionId:String(question.id??''),summary:text,options:Array.isArray(question.options)?question.options.map(value=>String(value)):[],multiSelect:question.multiSelect===true,target:{id:String(question.botId??session),kind:'bot'}});}});
+  const approvals=Array.isArray(teamRecord(team.work).approvals)?teamRecord(team.work).approvals as Object[]:[];
+  approvals.forEach(entry=>{const approval=teamRecord(entry);if(approval.answerable===false)return;const id=String(approval.id??'');if(!id)return;const key='a-'+id;if(seen.has(key))return;seen.add(key);const parts=[approval.taskTitle,approval.toolName??approval.tool,approval.reason].map(part=>typeof part==='string'?part:'').filter(part=>part!=='');out.push({key,type:'approval',id,summary:parts.join(' · ')||'待审批',toolName:typeof approval.toolName==='string'?approval.toolName:(typeof approval.tool==='string'?approval.tool:''),reason:typeof approval.reason==='string'?approval.reason:'',input:typeof approval.input==='string'?approval.input:'',sessionId:typeof approval.sessionId==='string'?approval.sessionId:'',target:{id:String(approval.botId??approval.roomId??''),kind:approval.roomId?'room':'bot'}});});
+  return out;
 }
 export class RelayAppModel {
  state=initialRelayView();
@@ -52,6 +62,7 @@ export class RelayAppModel {
  private draftWrites:Promise<void>=Promise.resolve();
  private history=new Map<string,RelayChatPage>();
  private work:TeamWork={};
+ private noticeBoot='';private noticeSeq=0;private noticeRead:Record<string,number>={};
  private recovery:LinkRecovery;
   private cloud:RelayCloudAuth|undefined;
   setCloudAuth(cloud:RelayCloudAuth):void{this.cloud=cloud;}
@@ -72,7 +83,7 @@ export class RelayAppModel {
   if(this.closed)return;
   this.state.reconnecting=phase==='connecting'||phase==='retrying';this.state.connectionCode=code;if(code)this.state.connectionStage='recovery';
   if(code){const diagnostic=this.connection.closeDiagnostic?.();this.state.lastDisconnectCode=[code,diagnostic?.nativeCode,diagnostic?.closeCode].filter(value=>value!==undefined&&value!=='').join(' / ');}
-  if(phase==='online'){this.state.connected=true;this.state.error='';this.state.status='已连接';}
+  if(phase==='online'){this.state.connected=true;this.state.error='';this.state.lastDisconnectCode='';this.state.status='已连接';}
   else{
    this.state.connected=false;this.state.running=false;
    if(phase==='rejected'&&(code==='ACCOUNT_AUTH_REQUIRED'||code==='ACCOUNT_AUTH_INVALID')){this.state.error='用 DS Bot 账号登录此中继';this.state.status='需要 DS Bot 账号';}
@@ -154,7 +165,7 @@ export class RelayAppModel {
    if(this.closed)throw new Error('配对已取消。');
    await this.store.saveHost(host);this.savedHost=host;this.state.hostName=host.name;this.state.connected=true;
    this.state.selected=undefined;this.state.screen='home';this.state.items=[];this.state.draft='';this.history.clear();
-   await this.readTeam();this.recovery.markOnline();this.state.status='已连接';
+   await this.readTeam();await this.readNotices();this.recovery.markOnline();this.state.status='已连接';
   }catch(error){this.state.connected=false;await this.connection.close();this.state.error=this.error(error);this.state.status='配对未完成';}
   finally{releaseRecovery();this.state.busy=false;this.emit();}
  }
@@ -173,10 +184,52 @@ export class RelayAppModel {
    }
   }
   private async openLink(host:SavedRelayHost,identity:RelayIdentity,pairingCode?:string,token?:string):Promise<void>{
-    if(token)await this.connection.connect(host,identity,pairingCode,token);
-    else if(pairingCode)await this.connection.connect(host,identity,pairingCode);
-    else await this.connection.connect(host,identity);
+    let hello:RelayHello;
+    if(token)hello=await this.connection.connect(host,identity,pairingCode,token);
+    else if(pairingCode)hello=await this.connection.connect(host,identity,pairingCode);
+    else hello=await this.connection.connect(host,identity);
+    if(hello)this.captureNoticeCursor(hello);
    }
+  private captureNoticeCursor(hello:RelayHello):void{
+   if(!hello.boot)return;
+   if(hello.boot!==this.noticeBoot){
+    this.noticeBoot=hello.boot;this.noticeSeq=typeof hello.seq==='number'?hello.seq:0;this.state.notices=[];this.recomputeNoticeUnread();
+   }else if(this.noticeSeq===0&&typeof hello.seq==='number'){this.noticeSeq=hello.seq;}
+  }
+  private async readNotices():Promise<void>{
+   try{
+    const body:Record<string,Object>={since:this.noticeSeq};
+    if(this.noticeBoot!=='')body.boot=this.noticeBoot;
+    const res=await this.connection.call<Object>('notices',body);
+    if(!res||typeof res!=='object')return;
+    const r=res as Record<string,Object>;
+    const boot=typeof r.boot==='string'?r.boot:this.noticeBoot;
+    const seq=typeof r.seq==='number'?r.seq:this.noticeSeq;
+    const list=Array.isArray(r.notices)?r.notices as Object[]:[];
+    const reset=r.reset===true||boot!==this.noticeBoot;
+    const merged:RelayNotice[]=[];
+    if(!reset)for(const item of this.state.notices)merged.push(item);
+    for(const entry of list){
+     const o=teamRecord(entry);const sn=typeof o.seq==='number'?o.seq:0;if(sn<=0)continue;
+     if(merged.some(n=>n.seq===sn))continue;
+     merged.push({seq:sn,time:typeof o.time==='number'?o.time:0,kind:typeof o.kind==='string'?o.kind:'alert',text:typeof o.text==='string'?o.text:'',botId:typeof o.botId==='string'?o.botId:undefined,roomId:typeof o.roomId==='string'?o.roomId:undefined,name:typeof o.name==='string'?o.name:undefined,title:typeof o.title==='string'?o.title:undefined,sessionId:typeof o.sessionId==='string'?o.sessionId:undefined});
+    }
+    merged.sort((a,b)=>a.seq-b.seq);
+    this.noticeBoot=boot;this.noticeSeq=Math.max(this.noticeSeq,seq);
+    this.state.notices=merged.slice(-200);
+    this.recomputeNoticeUnread();
+   }catch{/* older hosts may not expose notices; unread stays empty */}
+  }
+  private recomputeNoticeUnread():void{
+   const counts:Record<string,number>={};let total=0;
+   for(const notice of this.state.notices){
+    const key=notice.roomId?'room:'+notice.roomId:(notice.botId?'bot:'+notice.botId:'');if(key==='')continue;
+    if(notice.seq<=(this.noticeRead[key]??0))continue;
+    if(this.state.selected&&conversationKey(this.state.selected)===key)continue;
+    counts[key]=(counts[key]??0)+1;total+=1;
+   }
+   this.state.noticeUnread=counts;this.state.noticeUnreadTotal=total;
+  }
    private async accountToken(server:string,force:boolean):Promise<string|undefined>{
    if(!this.cloud)return undefined;
    const mode=await this.cloud.mode(server);
@@ -194,8 +247,10 @@ export class RelayAppModel {
   this.state.connected=true;
   try{
    await this.readTeam();
+   await this.readNotices();
    if(this.state.selected&&this.state.screen==='chat')await this.readChat(false);
    if(this.connection.isLive?.()===false)throw Object.assign(new Error('The restored link closed.'),{code:'TRANSPORT_CLOSED'});
+   this.state.error='';this.state.lastDisconnectCode='';
   }catch(error){this.state.connected=false;throw error;}
  }
  private async readTeam():Promise<void>{
@@ -204,6 +259,15 @@ export class RelayAppModel {
   const mains=new Set(value.mainBotIds??(value.mainBotId?[value.mainBotId]:[]));
   this.state.conversations=[...(value.bots??[]).filter(bot=>!bot.hidden).map(bot=>({...bot,kind:'bot',sessionId:bot.sessionId??bot.id,main:mains.has(bot.id),working:Boolean(this.work.bots?.[bot.id])})),
    ...(value.rooms??[]).filter(room=>!room.hidden).map(room=>({...room,name:room.name||'群聊',kind:'room',sessionId:room.sessionId??room.id,working:(this.work.rooms?.[room.id]?.length??0)>0}))];
+  const agentRows:RelayConversation[]=[];
+  for(const agent of (value.agents??[])){
+   if(agent.hidden)continue;
+   const sessions=agent.sessions??[];const sid=sessions.length>0?sessions[sessions.length-1]:'';
+   if(sid==='')continue;
+   agentRows.push({id:'agent:'+agent.id+':'+sid,name:agent.name||'DSH Agent',role:'DSH Agent',kind:'agent',sessionId:sid,agentId:agent.id,pinned:agent.pinned===true});
+  }
+  this.state.conversations=this.state.conversations.concat(agentRows);
+  this.recomputeNoticeUnread();
   if(this.state.selected){const updated=this.state.conversations.find(item=>conversationKey(item)===conversationKey(this.state.selected!));if(updated)Object.assign(this.state.selected,updated);}
   this.syncPending();this.syncRunning();
  }
@@ -211,7 +275,7 @@ export class RelayAppModel {
  async refresh(silent=false):Promise<void>{
   if(this.closed||this.state.busy||!this.state.connected||this.refreshInFlight)return;
   this.refreshInFlight=true;this.state.refreshing=true;if(!silent){this.state.busy=true;this.state.error='';}this.emit();
-  try{await this.readTeam();if(this.state.selected&&this.state.screen==='chat')await this.readChat(false);}
+  try{await this.readTeam();await this.readNotices();if(this.state.selected&&this.state.screen==='chat')await this.readChat(false);this.state.error='';this.state.lastDisconnectCode='';}
   catch(error){if(!this.closed)this.state.error=this.error(error);}
   finally{this.refreshInFlight=false;this.state.refreshing=false;if(!silent)this.state.busy=false;if(!this.closed)this.emit();}
  }
@@ -219,6 +283,7 @@ export class RelayAppModel {
   if(this.closed||this.state.busy)return;
   this.stashDraft();this.queueDraftSave();this.generation++;
   this.state.selected=conversation;this.state.screen='chat';
+  this.noticeRead[conversationKey(conversation)]=this.noticeSeq;this.recomputeNoticeUnread();
   const cached=this.history.get(conversationKey(conversation));
   this.state.items=cached?.items??[];this.state.cursor=cached?.cursor??null;
   this.syncPending();this.syncRunning();
@@ -237,9 +302,16 @@ export class RelayAppModel {
  }
  private async readChat(older:boolean):Promise<void>{
   const selected=this.state.selected;if(!selected)return;const generation=this.generation;
-  const payload:Record<string,Object>={steps:true};payload[selected.kind==='room'?'roomId':'botId']=selected.id;
-  if(older&&this.state.cursor)payload.cursor=this.state.cursor;
-  const page=await this.connection.call<RelayChatPage>(selected.kind==='room'?'room-chat':'chat',payload);
+  let page:RelayChatPage;
+  if(selected.kind==='agent'){
+   const agentPayload:Record<string,Object>={agentId:selected.agentId??'',steps:true};
+   if(older&&this.state.cursor)agentPayload.cursor=this.state.cursor;
+   page=await this.connection.call<RelayChatPage>('agent-chat',agentPayload);
+  }else{
+   const payload:Record<string,Object>={steps:true};payload[selected.kind==='room'?'roomId':'botId']=selected.id;
+   if(older&&this.state.cursor)payload.cursor=this.state.cursor;
+   page=await this.connection.call<RelayChatPage>(selected.kind==='room'?'room-chat':'chat',payload);
+  }
   if(this.closed||generation!==this.generation||this.state.selected!==selected||this.state.screen!=='chat')return;
   const incoming=(page.items??[]).map(item=>({...item,sessionId:item.sessionId??page.sessionId}));
   const cached=this.history.get(conversationKey(selected));
@@ -307,7 +379,25 @@ private async deliverPending():Promise<void>{
   if(this.state.screen==='chat')await this.readChat(false);
  }
  async retry():Promise<void>{if(this.state.busy||!this.state.connected||!this.pending)return;this.state.busy=true;this.state.error='';this.emit();try{await this.store.savePending(this.pending);await this.deliverPending();}catch(error){this.state.error=this.error(error);}finally{this.state.busy=false;this.emit();}}
- async stop():Promise<void>{const c=this.state.selected;if(!c||this.state.busy||!this.state.connected)return;this.state.busy=true;this.emit();try{await this.connection.call(c.kind==='room'?'stop-room-work':'stop-chat',c.kind==='room'?{roomId:c.id}:{botId:c.id});this.state.status='已请求停止当前工作';}catch(error){this.state.error=this.error(error);}finally{this.state.busy=false;this.emit();}}
+ async stop():Promise<void>{const c=this.state.selected;if(!c||this.state.busy||!this.state.connected)return;this.state.busy=true;this.emit();try{
+  if(c.kind==='room')await this.connection.call('stop-room-work',{roomId:c.id});
+  else if(c.kind==='agent')await this.connection.call('stop-agent',{agentId:c.agentId??'',sessionId:c.sessionId??''});
+  else await this.connection.call('stop-chat',{botId:c.id});
+  this.state.status='已请求停止当前工作';
+ }catch(error){this.state.error=this.error(error);}finally{this.state.busy=false;this.emit();}}
+ async addAgent():Promise<string>{
+  if(this.closed||this.state.busy||!this.state.connected)return '';
+  this.state.busy=true;this.state.error='';this.emit();
+  try{
+   const result=await this.connection.call<Object>('add-agent',{});
+   const r=teamRecord(result);const id=typeof r.id==='string'?r.id:'';const sessions=Array.isArray(r.sessions)?r.sessions.map(String):[];
+   await this.readTeam();
+   const conversationId=id!==''&&sessions.length>0?'agent:'+id+':'+sessions[sessions.length-1]:'';
+   if(conversationId!==''){const found=this.state.conversations.find(item=>item.id===conversationId);if(found){this.state.busy=false;await this.select(found);}}
+   return conversationId;
+  }catch(error){this.state.error=this.error(error);return '';}
+  finally{this.state.busy=false;this.emit();}
+ }
  private scheduleRefresh():void{if(this.closed||!this.foreground||this.timer||!this.state.connected)return;this.timer=setTimeout(()=>{this.timer=undefined;if(this.state.busy||this.refreshInFlight)this.scheduleRefresh();else void this.refresh(true);},500);}
  async dispose():Promise<void>{this.stashDraft();this.closed=true;this.recovery.dispose();this.generation++;if(this.timer)clearTimeout(this.timer);this.timer=undefined;try{await this.flushDrafts();}finally{await this.connection.close();}}
 }

@@ -1,10 +1,15 @@
 import { RelayConnection } from '../relay/RelayConnection';
 import { appVersionLabel } from '../relay/AppInfo';
 import { RelaySettingsApi } from '../relay/RelaySettingsApi';
-import { SettingsModel, SettingsState, initialSettings, BotConfig, MemoryRow, ScheduleRow, PermissionOption, SecretRow, ConnectorRow, CapabilityRow, ModelOption, ScheduleWhen, isCapabilityAttached, cloneBot, botPatch, validateBotDraft } from '../relay/SettingsModel';
+import { SettingsModel, SettingsState, initialSettings, BotConfig, GroupRow, MemoryRow, ScheduleRow, PermissionOption, SecretRow, ConnectorRow, CapabilityRow, ModelOption, UsageBucketRow, UsageRankRow, UsageOwner, ScheduleWhen, isCapabilityAttached, cloneBot, botPatch, validateBotDraft } from '../relay/SettingsModel';
+import { compact, rangeLabels } from '../features/usage-model';
 import { PhonePalette, phonePalette, initials } from '../relay/Presentation';
+import { CharacterAvatar } from './CharacterAvatar';
 
 const EFFORTS: string[] = ['', 'low', 'medium', 'high', 'xhigh', 'max'];
+const BOT_SHAPES: string[] = ['whale','star','moon','wave','squircle','zed','hex','gumdrop','peanut','saucer','bunny','kitty','beacon'];
+const BOT_COLORS: string[] = ['black','brown','red','orange','yellow','green','cyan','blue','violet','magenta','gray'];
+const USAGE_RANGES: string[] = ['24h','7d','30d','12w','12m','custom'];
 
 @Component
 export struct SettingsPanel {
@@ -43,19 +48,29 @@ export struct SettingsPanel {
   @State private secName: string = '';
   @State private secValue: string = '';
   @State private confirmDeleteBot: boolean = false;
+  @State private disconnectConnectorId: string = '';
   @State private confirmDeleteRoom: boolean = false;
   @State private newBotName: string = '';
+  @State private newBotRole: string = '';
+  @State private newBotInstructions: string = '';
   @State private newBotColor: string = 'blue';
-  @State private newBotShape: string = 'circle';
+  @State private newBotShape: string = 'whale';
   @State private newBotModel: string = '';
   @State private newGroupName: string = '';
   @State private newGroupMembers: string[] = [];
   @State private newGroupAdmin: string = '';
+  @State private newGroupQuery: string = '';
+  @State private newGroupStep: 'members'|'details' = 'members';
   @State private formId: string = '';
   @State private formMode: string = '';
   @State private formValue: string = '';
   @State private clientId: string = '';
   @State private clientSecret: string = '';
+  @State private usageCustomOpen: boolean = false;
+  @State private usageFrom: string = '';
+  @State private usageTo: string = '';
+  @State private usageError: string = '';
+  @State private confirmDiagnosticsClear: boolean = false;
   private model: SettingsModel = new SettingsModel(() => { this.s = this.model.snapshot(); this.syncDraft(); });
   private configured: boolean = false;
 
@@ -67,12 +82,12 @@ export struct SettingsPanel {
   }
   private pendingBotId: string = '';
   private connectorLabel(c: ConnectorRow): string {
-    if (c.state === 'ready') return '已连接';
-    if (c.state === 'connecting') return '连接中';
-    if (c.state === 'error') return '连接出错';
-    if (c.state === 'needs-sign-in') return '需要登录';
-    if (c.state === 'needs-client') return '需要配置客户端';
-    return '未连接';
+    if (c.state === 'ready') return c.account ? this.tx('已连接：', 'Connected: ') + c.account : this.tx('已连接', 'Connected');
+    if (c.state === 'connecting') return this.tx('连接中', 'Connecting');
+    if (c.state === 'error') return c.error ? c.error : this.tx('连接出错', 'Connection failed');
+    if (c.state === 'needs-sign-in') return this.tx('需要登录', 'Sign in needed');
+    if (c.state === 'needs-client') return this.tx('需要配置客户端', 'Client setup needed');
+    return this.tx('未连接', 'Not connected');
   }
   aboutToUpdate(): void { this.connectModel(); }
   private connectModel(): void {
@@ -98,11 +113,14 @@ export struct SettingsPanel {
       private: this.dPrivate, capabilities: base ? base.capabilities.slice() : [] };
   }
   private openBot(id: string): void { this.pickBot(id); this.page = 'bot'; }
+  private openGroup(group: GroupRow): void {
+    this.roomTitle = group.name; this.roomId = group.id; this.roomMembers = group.memberNames; this.confirmDeleteRoom = false; this.page = 'room';
+  }
   private async createBotNow(): Promise<void> {
     this.createError = '';
-    const id = await this.model.createBot(this.newBotName, this.newBotModel, this.newBotColor, this.newBotShape);
+    const id = await this.model.createBot(this.newBotName, this.newBotModel, this.newBotColor, this.newBotShape, this.newBotRole, this.newBotInstructions);
     if (id !== undefined) {
-      this.newBotName = '';
+      this.newBotName = ''; this.newBotRole = ''; this.newBotInstructions = '';
       this.onCreated();
     } else if (this.s.error !== '') {
       this.createError = this.s.error;
@@ -127,14 +145,19 @@ export struct SettingsPanel {
   private async createRoomNow(): Promise<void> {
     this.createError = '';
     if (this.newGroupMembers.length < 2) {
-      this.createError = '群聊至少需要两个 Bot 成员';
+      this.createError = this.tx('群聊至少需要两个 Bot 成员', 'Pick at least two Bots.');
       return;
     }
-    const lead = this.groupLead();
-    const id = await this.model.createRoom('', this.newGroupMembers, lead);
+    if (!this.newGroupAdmin || !this.newGroupMembers.includes(this.newGroupAdmin)) {
+      this.createError = this.tx('请选择一位管理员和至少一个其他 Bot。', 'Choose an admin and at least one other Bot.');
+      return;
+    }
+    const id = await this.model.createRoom(this.newGroupName, this.newGroupMembers, this.newGroupAdmin);
     if (id !== undefined) {
+      this.newGroupName = '';
       this.newGroupMembers = [];
       this.newGroupAdmin = '';
+      this.newGroupStep = 'members';
       this.onCreated();
     } else if (this.s.error !== '') {
       this.createError = this.s.error;
@@ -147,18 +170,62 @@ export struct SettingsPanel {
       this.newGroupMembers = this.newGroupMembers.filter(x => x !== id);
       if (this.newGroupAdmin === id) this.newGroupAdmin = '';
     } else {
+      // The admin is never chosen for the person; they pick one on the details step.
       this.newGroupMembers = this.newGroupMembers.concat(id);
-      if (this.newGroupAdmin === '') this.newGroupAdmin = id;
     }
   }
   private groupLead(): string {
     if (this.newGroupAdmin !== '' && this.newGroupMembers.includes(this.newGroupAdmin)) return this.newGroupAdmin;
     return this.newGroupMembers.length > 0 ? this.newGroupMembers[0] : '';
   }
+  private confirmDisconnect(connector: ConnectorRow): void { this.disconnectConnectorId = connector.id; }
+  private async doDisconnectConnector(): Promise<void> {
+    if (!this.disconnectConnectorId) return;
+    await this.model.connector(this.disconnectConnectorId, 'disconnect');
+    this.disconnectConnectorId = '';
+  }
   private tx(zh: string, en: string): string { return this.phoneLang === 'en' ? en : zh; }
+  private usageRangeLabel(id: string): string {
+    if (id === '24h') return this.tx('24 小时', '24 hours');
+    if (id === '7d') return this.tx('近 7 天', '7 days');
+    if (id === '30d') return this.tx('近 30 天', '30 days');
+    if (id === '12w') return this.tx('12 周', '12 weeks');
+    if (id === '12m') return this.tx('12 个月', '12 months');
+    if (id === 'custom') return this.tx('自定义', 'Custom');
+    return this.tx(rangeLabels[id] ?? id, rangeLabels[id] ?? id);
+  }
+  private usageChangeText(): string {
+    const u = this.s.usage;
+    if (u.previous <= 0) return '';
+    const change = Math.round(((u.total.total - u.previous) * 100) / u.previous);
+    return (change >= 0 ? '↑ ' : '↓ ') + Math.abs(change) + '% ' + this.tx('较上一周期', 'vs previous period');
+  }
+  private usageShare(part: number, total: number): string {
+    return total > 0 ? Math.round((part * 100) / total) + '%' : '0%';
+  }
+  private usageModelName(key: string): string {
+    for (const model of this.s.usage.models) if (model.key === key) return model.name;
+    return '';
+  }
+  private chooseUsageRange(id: string): void {
+    this.usageError = '';
+    if (id === 'custom') {
+      this.usageCustomOpen = true;
+      if (this.usageFrom === '') this.usageFrom = this.s.usage.from.slice(0, 10);
+      if (this.usageTo === '') this.usageTo = this.s.usage.to.slice(0, 10);
+      return;
+    }
+    this.usageCustomOpen = false;
+    this.model.chooseUsageRange(id);
+  }
+  private applyUsageCustom(): void {
+    this.usageError = this.model.applyUsageCustom(this.usageFrom, this.usageTo);
+    if (this.usageError === '') this.usageCustomOpen = false;
+  }
   private title(): string {
     if (this.page === 'hub') return this.tx('设置', 'Settings');
     if (this.page === 'bots') return this.tx('机器人', 'Bots');
+    if (this.page === 'groups') return this.tx('群聊', 'Group chats');
     if (this.page === 'newbot') return this.tx('新建 Bot', 'New Bot');
     if (this.page === 'newgroup') return this.tx('新建群聊', 'New group');
     if (this.page === 'bot') return this.dName !== '' ? this.dName : this.tx('机器人', 'Bot');
@@ -168,11 +235,13 @@ export struct SettingsPanel {
     if (this.page === 'language') return this.tx('语言', 'Language');
     if (this.page === 'notifications') return this.tx('通知', 'Notifications');
     if (this.page === 'location') return this.tx('位置', 'Location');
+
     if (this.page === 'updates') return this.tx('更新与诊断', 'Updates & diagnostics');
     if (this.page === 'models') return this.tx('模型', 'Models');
     if (this.page === 'memory') return this.tx('记忆', 'Memory');
     if (this.page === 'schedules') return this.tx('定时任务', 'Schedules');
     if (this.page === 'usage') return this.tx('用量', 'Usage');
+    if (this.page === 'feedback') return this.tx('反馈与诊断', 'Feedback');
     if (this.page === 'secrets') return this.tx('密钥', 'Secrets');
     if (this.page === 'connectors') return this.tx('连接器', 'Connectors');
     if (this.page === 'capabilities') return this.tx('能力', 'Capabilities');
@@ -188,7 +257,8 @@ export struct SettingsPanel {
     this.page = page;
     if (page === 'memory' && this.selectedBotId !== '') this.model.loadMemory(this.selectedBotId);
     else if (page === 'schedules') this.model.loadSchedules();
-    else if (page === 'usage') this.model.loadUsage(this.selectedBotId !== '' ? this.selectedBotId : undefined);
+    else if (page === 'usage') this.model.loadUsage();
+    else if (page === 'feedback') this.model.loadDiagnostics();
   }
   @Builder private bar() {
     Row({ space: 10 }) {
@@ -249,9 +319,9 @@ export struct SettingsPanel {
     Column({ space: 0 }) {
       this.sectionLabel(this.tx('手机', 'Phone'))
       this.row(this.tx('电脑', 'Computer'), '', () => { this.page = 'computer'; })
-      this.row('DS Bot', this.accountLabel, () => { this.onOpenAccount(); })
+      this.row(this.tx('DS Bot 账号', 'DS Bot account'), this.accountLabel, () => { this.onOpenAccount(); })
       this.row(this.tx('外观', 'Appearance'), this.phoneTheme === 'light' ? this.tx('浅色', 'Light') : (this.phoneTheme === 'dark' ? this.tx('深色', 'Dark') : this.tx('跟随系统', 'System')), () => { this.page = 'appearance'; })
-      this.row(this.tx('语言', 'Language'), this.phoneLang === 'en' ? 'English' : '简体中文', () => { this.page = 'language'; })
+      this.row(this.tx('语言', 'Language'), this.languageLabel(), () => { this.page = 'language'; })
       this.row(this.tx('通知', 'Notifications'), this.phoneNotify ? this.tx('开', 'On') : this.tx('关', 'Off'), () => { this.page = 'notifications'; })
       this.row(this.tx('应用更新', 'App update'), '', () => { this.page = 'updates'; })
       Text(this.tx('回车发送消息', 'Enter sends message')).fontSize(14).fontColor(this.palette.secondary).padding({ left: 20, right: 20, top: 8, bottom: 6 })
@@ -268,15 +338,22 @@ export struct SettingsPanel {
       }.width('100%').padding({ left: 20, right: 20 })
       this.sectionLabel(this.tx('团队', 'Team'))
       this.row(this.tx('机器人', 'Bots'), this.s.bots.length > 0 ? (this.s.bots.length + '') : '', () => { this.openPage('bots'); })
+      this.row(this.tx('群聊', 'Group chats'), this.s.groups.length > 0 ? (this.s.groups.length + '') : '', () => { this.openPage('groups'); })
       this.row(this.tx('模型', 'Models'), this.s.models.length > 0 ? (this.s.models.length + '') : '', () => { this.openPage('models'); })
       this.row(this.tx('连接器', 'Connectors'), this.s.connectors.length > 0 ? (this.s.connectors.length + '') : '', () => { this.openPage('connectors'); })
       this.row(this.tx('能力', 'Capabilities'), this.s.capabilities.length > 0 ? (this.s.capabilities.length + '') : '', () => { this.openPage('capabilities'); })
+      this.row(this.tx('定时任务', 'Scheduled tasks'), this.s.schedules.length > 0 ? (this.s.schedules.length + '') : '', () => { this.openPage('schedules'); })
       this.row(this.tx('用量', 'Usage'), '', () => { this.openPage('usage'); })
       this.row(this.tx('密钥', 'Secrets'), '', () => { this.openPage('secrets'); })
-      this.row(this.tx('位置', 'Location'), '', () => { this.page = 'location'; })
-      this.row(this.tx('更新与诊断', 'Updates & diagnostics'), '', () => { this.page = 'updates'; })
+      this.row(this.tx('反馈与诊断', 'Feedback'), '', () => { this.openPage('feedback'); })
       this.row(this.tx('关于', 'About'), '', () => { this.openPage('about'); })
     }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+  private languageLabel(): string {
+    if (this.phoneLang === 'host') return this.tx('跟随主机', 'Follow host');
+    if (this.phoneLang === 'system') return this.tx('跟随系统', 'Follow system');
+    if (this.phoneLang === 'en') return 'English';
+    return '简体中文';
   }
   @Builder private appearancePage() {
     Column({ space: 10 }) {
@@ -290,10 +367,14 @@ export struct SettingsPanel {
   }
   @Builder private languagePage() {
     Column({ space: 10 }) {
-      Button('简体中文').width('100%').height(44).backgroundColor(this.phoneLang === 'zh' ? this.palette.accent : this.palette.card).fontColor(this.phoneLang === 'zh' ? this.palette.accentInk : this.palette.ink)
-        .onClick(() => { this.onPhoneChange(this.phoneTheme, 'zh', this.phoneNotify); })
+      Button(this.tx('跟随主机', 'Follow host')).width('100%').height(44).backgroundColor(this.phoneLang === 'host' ? this.palette.accent : this.palette.card).fontColor(this.phoneLang === 'host' ? this.palette.accentInk : this.palette.ink)
+        .onClick(() => { this.onPhoneChange(this.phoneTheme, 'host', this.phoneNotify); })
+      Button(this.tx('跟随系统', 'Follow system')).width('100%').height(44).backgroundColor(this.phoneLang === 'system' ? this.palette.accent : this.palette.card).fontColor(this.phoneLang === 'system' ? this.palette.accentInk : this.palette.ink)
+        .onClick(() => { this.onPhoneChange(this.phoneTheme, 'system', this.phoneNotify); })
       Button('English').width('100%').height(44).backgroundColor(this.phoneLang === 'en' ? this.palette.accent : this.palette.card).fontColor(this.phoneLang === 'en' ? this.palette.accentInk : this.palette.ink)
         .onClick(() => { this.onPhoneChange(this.phoneTheme, 'en', this.phoneNotify); })
+      Button('简体中文').width('100%').height(44).backgroundColor(this.phoneLang === 'zh' ? this.palette.accent : this.palette.card).fontColor(this.phoneLang === 'zh' ? this.palette.accentInk : this.palette.ink)
+        .onClick(() => { this.onPhoneChange(this.phoneTheme, 'zh', this.phoneNotify); })
     }.width('100%').padding({ left: 20, right: 20, top: 12, bottom: 24 })
   }
   @Builder private notificationsPage() {
@@ -317,6 +398,46 @@ export struct SettingsPanel {
           else this.confirmDeleteRoom = true;
         })
     }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 20, right: 20, top: 12, bottom: 24 })
+  }
+  @Builder private groupsPage() {
+    Column({ space: 0 }) {
+      Button(this.tx('新建群聊', 'New group chat')).width('100%').height(44).fontSize(15).backgroundColor(this.palette.accent).fontColor(this.palette.accentInk)
+        .onClick(() => { this.newGroupName = ''; this.newGroupMembers = []; this.newGroupAdmin = ''; this.newGroupQuery = ''; this.newGroupStep = 'members'; this.page = 'newgroup'; })
+      ForEach(this.s.groups, (group: GroupRow) => {
+        Row({ space: 8 }) {
+          Column({ space: 3 }) {
+            Text(group.name).fontSize(16).fontColor(this.palette.ink).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(group.memberNames.join(' · ')).fontSize(12).fontColor(this.palette.muted).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          Text('›').fontSize(18).fontColor(this.palette.muted)
+        }.width('100%').constraintSize({ minHeight: 56 }).padding({ left: 20, right: 20, top: 8, bottom: 8 }).backgroundColor(this.palette.card)
+          .onClick(() => { this.openGroup(group); })
+      }, (group: GroupRow) => group.id)
+      if (this.s.groups.length === 0 && !this.s.loading) {
+        Text(this.tx('还没有群聊', 'No group chats yet')).fontSize(14).fontColor(this.palette.secondary).padding(24)
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+  @Builder private feedbackPage() {
+    Column({ space: 10 }) {
+      Text(this.tx('预览诊断会读取电脑端生成的诊断摘要；不会自动发送到 GitHub。', 'Previewing reads a diagnostics summary generated on the computer. Nothing is sent to GitHub automatically.')).fontSize(13).fontColor(this.palette.secondary)
+      Row({ space: 8 }) {
+        Button(this.tx('预览诊断', 'Preview diagnostics')).height(40).fontSize(14).backgroundColor(this.palette.accent).fontColor(this.palette.accentInk)
+          .enabled(!this.s.loading).onClick(() => { this.model.loadDiagnostics(); })
+        Button(this.confirmDiagnosticsClear ? this.tx('确认清除', 'Confirm clear') : this.tx('清除日志', 'Clear log')).height(40).fontSize(14).backgroundColor(this.palette.card).fontColor(this.palette.danger)
+          .enabled(!this.s.loading).onClick(() => {
+            if (this.confirmDiagnosticsClear) { this.confirmDiagnosticsClear = false; this.model.clearDiagnostics(); }
+            else this.confirmDiagnosticsClear = true;
+          })
+      }.width('100%')
+      if (this.s.diagnosticsTotal > 0) {
+        Text(this.tx('共 {n} 条诊断记录', '{n} diagnostic entries').replace('{n}', String(this.s.diagnosticsTotal))).fontSize(12).fontColor(this.palette.muted)
+      }
+      if (this.s.diagnosticsMarkdown !== '') {
+        Text(this.s.diagnosticsMarkdown).fontSize(12).fontColor(this.palette.ink).copyOption(CopyOptions.LocalDevice)
+          .backgroundColor(this.palette.card).padding(10).borderRadius(8).width('100%')
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 20, right: 20, top: 8, bottom: 24 })
   }
   @Builder private placeholderPage(title: string, body: string) {
     Column({ space: 10 }) {
@@ -457,16 +578,134 @@ export struct SettingsPanel {
       }, (task: ScheduleRow) => task.id)
     }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 20, right: 20, top: 8, bottom: 24 })
   }
+  @Builder private usageRankList(rows: UsageRankRow[]) {
+    ForEach(rows, (row: UsageRankRow) => {
+      Column({ space: 4 }) {
+        Row({ space: 8 }) {
+          Text(row.name + (row.deleted ? this.tx(' · 已删除', ' · Deleted') : '')).fontSize(14).fontColor(this.palette.ink).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(compact(row.total)).fontSize(14).fontColor(this.palette.ink)
+          Text(this.usageShare(row.total, this.s.usage.total.total)).fontSize(12).fontColor(this.palette.muted).width(44).textAlign(TextAlign.End)
+        }.width('100%')
+        Stack({ alignContent: Alignment.Start }) {
+          Row().width('100%').height(3).backgroundColor(this.palette.hover).borderRadius(2)
+          Row().width(this.usageShare(row.total, this.s.usage.total.total)).height(3).backgroundColor(this.palette.accent).borderRadius(2)
+        }.width('100%')
+        Text(this.tx('{n} 次调用', '{n} calls').replace('{n}', String(row.calls))).fontSize(11).fontColor(this.palette.muted)
+      }.width('100%').padding({ top: 6, bottom: 6 })
+    }, (row: UsageRankRow) => row.key)
+  }
   @Builder private usagePage() {
-    Column({ space: 8 }) {
-      this.botChooser()
-      Button('刷新用量').height(38).fontSize(13).backgroundColor(this.palette.card).fontColor(this.palette.ink).onClick(() => { this.model.loadUsage(this.selectedBotId || undefined); })
-      ForEach(this.s.usageLines, (line: string) => { Text(line).fontSize(14).fontColor(this.palette.secondary) }, (line: string, index: number) => index + ':' + line)
-      if (this.s.usageModels.length > 0) {
-        Text('按模型').fontSize(13).fontColor(this.palette.muted).margin({ top: 6 })
-        ForEach(this.s.usageModels, (line: string, index: number) => { Text(line).fontSize(13).fontColor(this.palette.ink) }, (line: string, index: number) => 'm' + index + ':' + line)
+    Column({ space: 10 }) {
+      Row({ space: 8 }) {
+        Text(this.tx('电脑端记录的 Token 用量', 'Recorded token usage on the host')).fontSize(13).fontColor(this.palette.secondary).layoutWeight(1)
+        Button(this.tx('刷新', 'Refresh')).height(34).fontSize(13).backgroundColor(this.palette.card).fontColor(this.palette.ink).onClick(() => { this.model.loadUsage(); })
+      }.width('100%')
+      Text(this.s.usage.scanning ? this.tx('正在读取更早会话…', 'Reading older conversations…') : this.tx('按电脑端时区统计', 'Grouped by the host time zone')).fontSize(11).fontColor(this.palette.muted)
+      Scroll() {
+        Row({ space: 8 }) {
+          ForEach(USAGE_RANGES, (id: string) => {
+            Button(this.usageRangeLabel(id)).height(34).fontSize(13)
+              .fontColor(id === this.s.usageRangeId ? this.palette.accent : this.palette.secondary)
+              .backgroundColor(id === this.s.usageRangeId ? this.palette.hover : this.palette.card)
+              .onClick(() => { this.chooseUsageRange(id); })
+          }, (id: string) => id)
+        }
+      }.scrollable(ScrollDirection.Horizontal).width('100%')
+      if (this.usageCustomOpen) {
+        Column({ space: 6 }) {
+          Text(this.tx('开始日期 (YYYY-MM-DD)', 'From (YYYY-MM-DD)')).fontSize(13).fontColor(this.palette.secondary)
+          TextInput({ text: this.usageFrom, placeholder: '2026-01-01' }).height(42).fontSize(14).backgroundColor(this.palette.card).onChange((v: string) => { this.usageFrom = v; })
+          Text(this.tx('结束日期 (YYYY-MM-DD)', 'To (YYYY-MM-DD)')).fontSize(13).fontColor(this.palette.secondary)
+          TextInput({ text: this.usageTo, placeholder: '2026-01-31' }).height(42).fontSize(14).backgroundColor(this.palette.card).onChange((v: string) => { this.usageTo = v; })
+          Row({ space: 8 }) {
+            Button(this.tx('取消', 'Cancel')).height(36).fontSize(13).backgroundColor(this.palette.card).fontColor(this.palette.ink).onClick(() => { this.usageCustomOpen = false; this.usageError = ''; })
+            Button(this.tx('应用范围', 'Apply range')).height(36).fontSize(13).backgroundColor(this.palette.accent).fontColor(this.palette.accentInk).onClick(() => { this.applyUsageCustom(); })
+          }.width('100%').justifyContent(FlexAlign.End)
+          if (this.usageError !== '') {
+            Text(this.usageError).fontSize(12).fontColor(this.palette.danger)
+          }
+        }.width('100%').padding(10).backgroundColor(this.palette.card).borderRadius(12)
       }
-      if (this.s.usageLines.length === 0) { Text('点“刷新用量”读取电脑端统计').fontSize(13).fontColor(this.palette.muted) }
+      Text(this.tx('Bot 或群聊', 'Bot or group')).fontSize(12).fontColor(this.palette.muted)
+      Scroll() {
+        Row({ space: 8 }) {
+          Button(this.tx('全部会话', 'All conversations')).height(34).fontSize(13)
+            .fontColor(this.s.usageOwnerKey === '' ? this.palette.accent : this.palette.secondary)
+            .backgroundColor(this.s.usageOwnerKey === '' ? this.palette.hover : this.palette.card)
+            .onClick(() => { this.model.setUsageOwner(''); })
+          ForEach(this.s.usage.owners, (owner: UsageRankRow) => {
+            Button(owner.name + (owner.deleted ? this.tx(' · 已删除', ' · Deleted') : '')).height(34).fontSize(13)
+              .fontColor(this.s.usageOwnerKey === owner.key ? this.palette.accent : this.palette.secondary)
+              .backgroundColor(this.s.usageOwnerKey === owner.key ? this.palette.hover : this.palette.card)
+              .onClick(() => { this.model.setUsageOwner(owner.key); })
+          }, (owner: UsageRankRow) => owner.key)
+        }
+      }.scrollable(ScrollDirection.Horizontal).width('100%')
+      Text(this.tx('模型', 'Model')).fontSize(12).fontColor(this.palette.muted)
+      Scroll() {
+        Row({ space: 8 }) {
+          Button(this.tx('全部模型', 'All models')).height(34).fontSize(13)
+            .fontColor(this.s.usageModelKey === '' ? this.palette.accent : this.palette.secondary)
+            .backgroundColor(this.s.usageModelKey === '' ? this.palette.hover : this.palette.card)
+            .onClick(() => { this.model.setUsageModel(''); })
+          ForEach(this.s.usage.models, (model: UsageRankRow) => {
+            Button(model.name).height(34).fontSize(13)
+              .fontColor(this.s.usageModelKey === model.key ? this.palette.accent : this.palette.secondary)
+              .backgroundColor(this.s.usageModelKey === model.key ? this.palette.hover : this.palette.card)
+              .onClick(() => { this.model.setUsageModel(model.key); })
+          }, (model: UsageRankRow) => model.key)
+        }
+      }.scrollable(ScrollDirection.Horizontal).width('100%')
+      if (!this.s.usage.loaded) {
+        Text(this.tx('正在读取用量…', 'Loading usage…')).fontSize(13).fontColor(this.palette.muted)
+      } else {
+        Row({ space: 8 }) {
+          Column({ space: 2 }) {
+            Text(this.tx('Token 总量', 'Tokens')).fontSize(11).fontColor(this.palette.muted)
+            Text(compact(this.s.usage.total.total)).fontSize(20).fontWeight(FontWeight.Bold).fontColor(this.palette.ink)
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+          Column({ space: 2 }) {
+            Text(this.tx('缓存命中率', 'Cache hit rate')).fontSize(11).fontColor(this.palette.muted)
+            Text(this.usageShare(this.s.usage.total.cacheRead, this.s.usage.total.input + this.s.usage.total.cacheRead)).fontSize(20).fontWeight(FontWeight.Bold).fontColor(this.palette.ink)
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+          Column({ space: 2 }) {
+            Text(this.tx('输出', 'Output')).fontSize(11).fontColor(this.palette.muted)
+            Text(compact(this.s.usage.total.output)).fontSize(20).fontWeight(FontWeight.Bold).fontColor(this.palette.ink)
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+          Column({ space: 2 }) {
+            Text(this.tx('调用', 'Calls')).fontSize(11).fontColor(this.palette.muted)
+            Text(String(this.s.usage.total.calls)).fontSize(20).fontWeight(FontWeight.Bold).fontColor(this.palette.ink)
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        }.width('100%').padding({ top: 6, bottom: 6 })
+        if (this.usageChangeText() !== '') {
+          Text(this.usageChangeText()).fontSize(12).fontColor(this.palette.secondary)
+        }
+        if (this.s.usage.total.calls === 0) {
+          Text(this.tx('所选范围暂无用量。', 'No usage in this range.')).fontSize(13).fontColor(this.palette.muted)
+        }
+        if (this.s.usage.buckets.length > 0) {
+          Text(this.tx('随时间变化', 'Tokens over time')).fontSize(13).fontColor(this.palette.muted)
+          Scroll() {
+            Row({ space: 6 }) {
+              ForEach(this.s.usage.buckets, (bucket: UsageBucketRow) => {
+                Column({ space: 3 }) {
+                  Column().width(12).height(2 + bucket.ratio * 110).backgroundColor(this.palette.accent).borderRadius(3)
+                  Text(bucket.key.slice(-5)).fontSize(9).fontColor(this.palette.muted).width(44).textAlign(TextAlign.Center).maxLines(1)
+                  Text(compact(bucket.total)).fontSize(9).fontColor(this.palette.secondary).width(44).textAlign(TextAlign.Center).maxLines(1)
+                }.width(44).height(136).justifyContent(FlexAlign.End).alignItems(HorizontalAlign.Center)
+              }, (bucket: UsageBucketRow) => bucket.key)
+            }
+          }.scrollable(ScrollDirection.Horizontal).width('100%')
+        }
+        if (this.s.usage.owners.length > 0) {
+          Text(this.tx('按 Bot / 群聊', 'By Bot or group')).fontSize(13).fontColor(this.palette.muted)
+          this.usageRankList(this.s.usage.owners)
+        }
+        if (this.s.usage.models.length > 0) {
+          Text(this.tx('按模型', 'By model')).fontSize(13).fontColor(this.palette.muted)
+          this.usageRankList(this.s.usage.models)
+        }
+      }
     }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 20, right: 20, top: 8, bottom: 24 })
   }
   @Builder private secretsPage() {
@@ -502,16 +741,40 @@ export struct SettingsPanel {
               Text(this.connectorLabel(connector)).fontSize(12).fontColor(connector.state === 'error' ? this.palette.danger : this.palette.secondary)
             }.alignItems(HorizontalAlign.Start).layoutWeight(1)
             if (connector.state === 'ready' || connector.state === 'connecting') {
-              Button(connector.state === 'connecting' ? '取消' : '断开').height(34).fontSize(13).backgroundColor(this.palette.card).fontColor(this.palette.ink)
-                .onClick(() => { this.model.connector(connector.id, connector.state === 'connecting' ? 'cancel' : 'disconnect'); })
+              if (connector.state === 'connecting') {
+                Button(this.tx('取消', 'Cancel')).height(34).fontSize(13).backgroundColor(this.palette.card).fontColor(this.palette.ink)
+                  .onClick(() => { this.model.connector(connector.id, 'cancel'); })
+              } else if (this.disconnectConnectorId === connector.id) {
+                Row({ space: 8 }) {
+                  Button(this.tx('确认断开', 'Confirm disconnect')).height(34).fontSize(13).backgroundColor(this.palette.danger).fontColor('#ffffff').onClick(() => { this.doDisconnectConnector(); })
+                  Button(this.tx('取消', 'Cancel')).height(34).fontSize(13).backgroundColor(this.palette.card).fontColor(this.palette.ink).onClick(() => { this.disconnectConnectorId = ''; })
+                }.width('100%')
+              } else {
+                Button(this.tx('断开', 'Disconnect')).height(34).fontSize(13).backgroundColor(this.palette.card).fontColor(this.palette.ink)
+                  .onClick(() => { this.confirmDisconnect(connector); })
+              }
             } else if (connector.state === 'error') {
-              Button('重试').height(34).fontSize(13).backgroundColor(this.palette.card).fontColor(this.palette.ink).onClick(() => { this.model.connector(connector.id, 'retry'); })
-              Button('断开').height(34).fontSize(13).backgroundColor(this.palette.card).fontColor(this.palette.ink).onClick(() => { this.model.connector(connector.id, 'disconnect'); })
+              Button(this.tx('重试', 'Try again')).height(34).fontSize(13).backgroundColor(this.palette.card).fontColor(this.palette.ink).onClick(() => { this.model.connector(connector.id, 'retry'); })
+              if (this.disconnectConnectorId === connector.id) {
+                Row({ space: 8 }) {
+                  Button(this.tx('确认断开', 'Confirm disconnect')).height(34).fontSize(13).backgroundColor(this.palette.danger).fontColor('#ffffff').onClick(() => { this.doDisconnectConnector(); })
+                  Button(this.tx('取消', 'Cancel')).height(34).fontSize(13).backgroundColor(this.palette.card).fontColor(this.palette.ink).onClick(() => { this.disconnectConnectorId = ''; })
+                }.width('100%')
+              } else {
+                Button(this.tx('断开', 'Disconnect')).height(34).fontSize(13).backgroundColor(this.palette.card).fontColor(this.palette.ink).onClick(() => { this.confirmDisconnect(connector); })
+              }
             } else if (connector.state === 'needs-sign-in') {
-              Button('重新登录').height(34).fontSize(13).backgroundColor(this.palette.card).fontColor(this.palette.accent).onClick(() => { this.beginConnect(connector); })
-              Button('断开').height(34).fontSize(13).backgroundColor(this.palette.card).fontColor(this.palette.ink).onClick(() => { this.model.connector(connector.id, 'disconnect'); })
+              Button(this.tx('重新登录', 'Sign in again')).height(34).fontSize(13).backgroundColor(this.palette.card).fontColor(this.palette.accent).onClick(() => { this.beginConnect(connector); })
+              if (this.disconnectConnectorId === connector.id) {
+                Row({ space: 8 }) {
+                  Button(this.tx('确认断开', 'Confirm disconnect')).height(34).fontSize(13).backgroundColor(this.palette.danger).fontColor('#ffffff').onClick(() => { this.doDisconnectConnector(); })
+                  Button(this.tx('取消', 'Cancel')).height(34).fontSize(13).backgroundColor(this.palette.card).fontColor(this.palette.ink).onClick(() => { this.disconnectConnectorId = ''; })
+                }.width('100%')
+              } else {
+                Button(this.tx('断开', 'Disconnect')).height(34).fontSize(13).backgroundColor(this.palette.card).fontColor(this.palette.ink).onClick(() => { this.confirmDisconnect(connector); })
+              }
             } else {
-              Button('连接').height(34).fontSize(13).backgroundColor(this.palette.card).fontColor(this.palette.accent).onClick(() => { this.beginConnect(connector); })
+              Button(this.tx('连接', 'Connect')).height(34).fontSize(13).backgroundColor(this.palette.card).fontColor(this.palette.accent).onClick(() => { this.beginConnect(connector); })
             }
           }.width('100%')
           if (connector.state === 'needs-client') {
@@ -549,19 +812,19 @@ export struct SettingsPanel {
         Row({ space: 8 }) {
           Column({ space: 3 }) {
             Text(capability.name).fontSize(14).fontColor(this.palette.ink).layoutWeight(1)
-          }
-          Button(isCapabilityAttached(this.currentBot(), capability.name) ? '已附加' : '附加').height(34).fontSize(13).backgroundColor(this.palette.card).fontColor(this.palette.ink)
-            .enabled(this.selectedBotId !== '').onClick(() => { this.model.toggleCapability(this.selectedBotId, capability.name, true); })
+            if (capability.description) { Text(capability.description).fontSize(12).fontColor(this.palette.muted).maxLines(2) }
+          }.layoutWeight(1)
+          Button(this.capabilityAttached(capability.name) ? this.tx('已附加', 'Attached') : this.tx('附加', 'Attach')).height(34).fontSize(13).backgroundColor(this.palette.card).fontColor(this.palette.ink)
+            .enabled(this.selectedBotId !== '').onClick(() => { this.model.toggleCapability(this.selectedBotId, capability.name, !this.capabilityAttached(capability.name)); })
         }.width('100%')
       }, (capability: CapabilityRow) => capability.name)
-      if (this.s.capabilities.length === 0) { Text('电脑端没有可附加的能力').fontSize(13).fontColor(this.palette.muted) }
+      if (this.s.capabilities.length === 0) { Text(this.tx('电脑端没有可附加的能力', 'No attachable capabilities on this host.')).fontSize(13).fontColor(this.palette.muted) }
     }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 20, right: 20, top: 8, bottom: 24 })
   }
   @Builder private aboutPage() {
     Column({ space: 12 }) {
       Text(appVersionLabel()).fontSize(18).fontWeight(FontWeight.Bold).fontColor(this.palette.ink)
       Text('手机只负责连接与显示，机器人在电脑上执行。').fontSize(13).fontColor(this.palette.secondary)
-      Button('检查电脑端更新').height(44).width('100%').backgroundColor(this.palette.card).fontColor(this.palette.ink).onClick(() => { this.model.checkUpdates(); })
       if (this.s.updateAvailable) { Text('电脑端有新版本 ' + this.s.updateVersion + '，请在电脑上更新。').fontSize(13).fontColor(this.palette.accent) }
     }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 20, right: 20, top: 12, bottom: 24 })
   }
@@ -575,25 +838,33 @@ export struct SettingsPanel {
           .enabled(!this.s.loading && this.newBotName.trim() !== '' && !this.botNameClash())
           .onClick(() => { this.createBotNow(); })
       }.width('100%').padding({ top: 4, bottom: 4 })
-      Row() { Text(this.initialsFor(this.newBotName || 'B')).fontSize(30).fontWeight(FontWeight.Medium).fontColor('#ffffff')
-        .width(72).height(72).textAlign(TextAlign.Center).backgroundColor(this.colorHex(this.newBotColor)).borderRadius(this.newBotShape === 'square' ? 8 : 36) }
-        .width('100%').justifyContent(FlexAlign.Center)
-      this.field(this.tx('名字', 'Name'), this.newBotName, this.tx('新 Bot 名字', 'New Bot name'), (value: string) => { this.newBotName = value; })
+      Row() {
+        CharacterAvatar({ look: { shape: this.newBotShape, color: this.newBotColor }, botId: '', edge: 88, dark: this.palette.main !== '#fcfcfc' })
+      }.width('100%').height(96).justifyContent(FlexAlign.Center)
+      this.field(this.tx('名字', 'Name'), this.newBotName, this.tx('新 Bot 名字（最多 40 字）', 'New Bot name (max 40 chars)'), (value: string) => { this.newBotName = value; })
       if (this.botNameClash()) { Text(this.tx('已有同名 Bot。', 'Another Bot has this name.')).fontSize(13).fontColor(this.palette.danger) }
       if (this.createError !== '') { Text(this.createError).fontSize(13).fontColor(this.palette.danger) }
-      Text(this.tx('角色形状', 'Shape')).fontSize(13).fontColor(this.palette.secondary)
-      Row({ space: 10 }) {
-        ForEach(['circle', 'square', 'diamond', 'hex'], (shape: string) => {
-          Button(shape === 'circle' ? '●' : (shape === 'square' ? '■' : (shape === 'diamond' ? '◆' : '⬢')))
-            .width(44).height(44).fontSize(20)
-            .backgroundColor(this.newBotShape === shape ? this.palette.accent : this.palette.card)
-            .fontColor(this.newBotShape === shape ? this.palette.accentInk : this.palette.ink)
-            .onClick(() => { this.newBotShape = shape; })
-        }, (shape: string) => shape)
-      }.width('100%')
+      Text(this.tx('角色标签', 'Role label')).fontSize(13).fontColor(this.palette.secondary)
+      this.field(this.tx('角色标签', 'Role label'), this.newBotRole, '例如：写作助手', (value: string) => { this.newBotRole = value; })
+      Text(this.tx('指令', 'Instructions')).fontSize(13).fontColor(this.palette.secondary)
+      TextArea({ text: this.newBotInstructions, placeholder: '希望这个 Bot 如何工作？' }).constraintSize({ minHeight: 70 }).fontSize(14).backgroundColor(this.palette.card).onChange((v: string) => { this.newBotInstructions = v; })
+      Text(this.tx('角色形状', 'Character shape')).fontSize(13).fontColor(this.palette.secondary)
+      Scroll() {
+        Row({ space: 8 }) {
+          ForEach(BOT_SHAPES, (shape: string) => {
+            Column({ space: 2 }) {
+              CharacterAvatar({ look: { shape, color: this.newBotColor }, botId: '', edge: 32, dark: this.palette.main !== '#fcfcfc' })
+              Text(this.shapeLabel(shape)).fontSize(9).fontColor(this.newBotShape === shape ? this.palette.accent : this.palette.secondary)
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            }.width(52).height(52).justifyContent(FlexAlign.Center)
+              .backgroundColor(this.newBotShape === shape ? this.palette.hover : this.palette.card)
+              .borderRadius(10).onClick(() => { this.newBotShape = shape; })
+          }, (shape: string) => shape)
+        }
+      }.width('100%').scrollable(ScrollDirection.Horizontal)
       Text(this.tx('颜色', 'Character color')).fontSize(13).fontColor(this.palette.secondary)
       Row({ space: 10 }) {
-        ForEach(['blue', 'green', 'orange', 'purple', 'pink', 'red'], (name: string) => {
+        ForEach(BOT_COLORS, (name: string) => {
           Circle().width(34).height(34).fill(this.colorHex(name))
             .borderWidth(this.newBotColor === name ? 3 : 0).borderColor(this.palette.ink)
             .onClick(() => { this.newBotColor = name; })
@@ -603,43 +874,84 @@ export struct SettingsPanel {
       this.chipRow(this.modelRefs(), this.newBotModel, this.modelNames(), (v: string) => { this.newBotModel = v; })
     }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 20, right: 20, top: 8, bottom: 24 })
   }
+  private shapeLabel(shape: string): string {
+    if (shape === 'whale') return this.tx('鲸鱼', 'Whale');
+    if (shape === 'star') return this.tx('星星', 'Star');
+    if (shape === 'moon') return this.tx('月亮', 'Moon');
+    if (shape === 'wave') return this.tx('波浪', 'Wave');
+    if (shape === 'squircle') return this.tx('圆角', 'Squircle');
+    if (shape === 'zed') return this.tx('公牛', 'Bull');
+    if (shape === 'hex') return this.tx('花朵', 'Blossom');
+    return shape;
+  }
   private botNameClash(): boolean { const n = this.newBotName.trim(); return n !== '' && this.s.bots.some(b => b.name === n); }
   private modelRefs(): string[] { return [''].concat(this.s.models.map((item: ModelOption) => item.ref)); }
   private modelNames(): string[] { return [this.tx('默认', 'Default')].concat(this.s.models.map((item: ModelOption) => item.name)); }
   private colorHex(name: string): string {
-    if (name === 'green') return '#00a35c';
-    if (name === 'orange') return '#f0883e';
-    if (name === 'purple') return '#8b5cf6';
-    if (name === 'pink') return '#ec4899';
+    if (name === 'black') return '#141414';
+    if (name === 'brown') return '#9a5b35';
     if (name === 'red') return '#e02135';
+    if (name === 'orange') return '#f0883e';
+    if (name === 'yellow') return '#e2a227';
+    if (name === 'green') return '#00a35c';
+    if (name === 'cyan') return '#00b8c8';
+    if (name === 'violet') return '#8b5cf6';
+    if (name === 'magenta') return '#ec4899';
+    if (name === 'gray') return '#808080';
     return '#3964fe';
   }
   private initialsFor(name: string): string { const t = name.trim(); return t !== '' ? Array.from(t).slice(0, 1).join('').toLocaleUpperCase() : 'B'; }
+  private capabilityAttached(name: string): boolean { return this.selectedBotId !== '' && isCapabilityAttached(this.currentBot(), name); }
+  private groupRoster(): BotConfig[] {
+    const needle = this.newGroupQuery.toLocaleLowerCase();
+    return this.s.bots.filter(bot => `${bot.name} ${bot.role || ''}`.toLocaleLowerCase().includes(needle));
+  }
   @Builder private newGroupPage() {
     Column({ space: 12 }) {
       Row({ space: 8 }) {
-        Button(this.tx('取消', 'Cancel')).height(40).fontSize(15).backgroundColor(this.palette.card).fontColor(this.palette.ink)
-          .onClick(() => { this.page = 'hub'; })
-        Text(this.tx('新建群聊', 'Create group chat')).fontSize(18).fontWeight(FontWeight.Medium).fontColor(this.palette.ink).layoutWeight(1).textAlign(TextAlign.Center)
-        Button(this.tx('创建', 'Create')).height(40).fontSize(15).backgroundColor(this.palette.accent).fontColor(this.palette.accentInk)
-          .enabled(!this.s.loading && this.newGroupMembers.length >= 2).onClick(() => { this.createRoomNow(); })
+        Button(this.newGroupStep === 'members' ? this.tx('取消', 'Cancel') : this.tx('返回', 'Back')).height(40).fontSize(15).backgroundColor(this.palette.card).fontColor(this.palette.ink)
+          .onClick(() => { if (this.newGroupStep === 'details') { this.newGroupStep = 'members'; } else { this.page = 'hub'; } })
+        Text(this.newGroupStep === 'members' ? this.tx('新建群聊', 'New group chat') : this.tx('群详情', 'Group details')).fontSize(18).fontWeight(FontWeight.Medium).fontColor(this.palette.ink).layoutWeight(1).textAlign(TextAlign.Center)
+        if (this.newGroupStep === 'members') {
+          Button(this.tx('下一步', 'Next')).height(40).fontSize(15).backgroundColor(this.palette.accent).fontColor(this.palette.accentInk)
+            .enabled(!this.s.loading && this.newGroupMembers.length >= 2).onClick(() => { this.newGroupStep = 'details'; })
+        } else {
+          Button(this.tx('创建', 'Create group')).height(40).fontSize(15).backgroundColor(this.palette.accent).fontColor(this.palette.accentInk)
+            .enabled(!this.s.loading && this.newGroupName.trim() !== '' && this.newGroupAdmin !== '' && this.newGroupMembers.length >= 2 && this.newGroupMembers.includes(this.newGroupAdmin))
+            .onClick(() => { this.createRoomNow(); })
+        }
       }.width('100%').padding({ top: 4, bottom: 4 })
-      Text(this.tx('至少选择两个 Bot，管理员带领群聊。', 'Pick at least two Bots. The admin leads the group.')).fontSize(13).fontColor(this.palette.secondary)
-      ForEach(this.s.bots, (bot: BotConfig) => {
-        Row({ space: 8 }) {
-          Button((this.newGroupMembers.includes(bot.id) ? '● ' : '') + bot.name).layoutWeight(1).height(40).fontSize(14)
-            .backgroundColor(this.palette.card).fontColor(this.palette.ink)
-            .onClick(() => { this.toggleGroupMember(bot.id); })
-          if (this.newGroupMembers.includes(bot.id) && this.groupLead() === bot.id) {
-            Text(this.tx('管理员', 'Admin')).fontSize(12).fontColor(this.palette.accent)
-          } else if (this.newGroupMembers.includes(bot.id) && this.newGroupMembers.length > 1) {
-            Button(this.tx('设为管理员', 'Make admin')).height(34).fontSize(12).backgroundColor(this.palette.sidebar).fontColor(this.palette.ink)
-              .onClick(() => { this.newGroupAdmin = bot.id; })
-          }
-        }.width('100%')
-      }, (bot: BotConfig) => bot.id)
+      if (this.newGroupStep === 'members') {
+        this.field(this.tx('搜索 Bot', 'Search Bots'), this.newGroupQuery, this.tx('搜索 Bot', 'Search Bots'), (value: string) => { this.newGroupQuery = value; })
+        Scroll() { Column({ space: 0 }) {
+          ForEach(this.groupRoster(), (bot: BotConfig) => {
+            Row({ space: 8 }) {
+              Button((this.newGroupMembers.includes(bot.id) ? '✓ ' : '') + bot.name).layoutWeight(1).height(48).fontSize(15)
+                .backgroundColor(this.newGroupMembers.includes(bot.id) ? this.palette.hover : this.palette.card).fontColor(this.palette.ink)
+                .onClick(() => { this.toggleGroupMember(bot.id); })
+            }.width('100%')
+          }, (bot: BotConfig) => bot.id)
+          if (this.s.loading) { Text(this.tx('正在读取 Bot 列表…', 'Loading Bots…')).fontSize(14).fontColor(this.palette.muted).padding(24) }
+          else if (this.groupRoster().length === 0) { Text(this.tx('没有找到 Bot。', 'No Bots found.')).fontSize(14).fontColor(this.palette.muted).padding(24) }
+        } }.width('100%').layoutWeight(1)
+        Text(this.newGroupMembers.length >= 2 ? this.tx('已选 {n} 个 Bot。继续下一步。', 'Selected {n} Bots. Continue to details.').replace('{n}',String(this.newGroupMembers.length)) : this.tx('至少选择两个 Bot。', 'Pick at least two Bots.')).fontSize(13).fontColor(this.palette.secondary).padding({ left: 20, right: 20, top: 6, bottom: 6 })
+      } else {
+        this.field(this.tx('群名', 'Group name'), this.newGroupName, this.tx('按成员命名或自定义群名（最多 60 字）', 'Group name (max 60 chars)'), (value: string) => { this.newGroupName = value; })
+        Text(this.tx('选择管理员', 'Choose an admin')).fontSize(13).fontColor(this.palette.secondary)
+        Scroll() { Column({ space: 8 }) {
+          ForEach(this.s.bots.filter(b => this.newGroupMembers.includes(b.id)), (bot: BotConfig) => {
+            Row({ space: 8 }) {
+              Text(bot.name).fontSize(16).fontColor(this.palette.ink)
+              if (this.newGroupAdmin === bot.id) { Text('✓').fontSize(14).fontColor(this.palette.accentInk) }
+              Button(this.newGroupAdmin === bot.id ? this.tx('取消管理员', 'Unset admin') : this.tx('设为管理员', 'Make admin')).height(32).fontSize(12).backgroundColor(this.palette.card).fontColor(this.palette.ink)
+                .onClick(() => { this.newGroupAdmin = bot.id; })
+            }.width('100%')
+          }, (bot: BotConfig) => bot.id)
+        } }.width('100%')
+        Text(this.newGroupAdmin !== '' ? this.tx('管理员带领群聊。', 'The admin leads the group.') : this.tx('请选择一位管理员和至少一个其他 Bot。', 'Choose an admin and at least one other Bot.')).fontSize(13).fontColor(this.palette.secondary).padding({ left: 20, right: 20, top: 6, bottom: 6 })
+      }
       if (this.createError !== '') { Text(this.createError).fontSize(13).fontColor(this.palette.danger) }
-    }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 20, right: 20, top: 8, bottom: 24 })
+    }.width('100%').height('100%').alignItems(HorizontalAlign.Start).padding({ left: 20, right: 20, top: 8, bottom: 24 })
   }
   build() {
     Column() {
@@ -649,6 +961,7 @@ export struct SettingsPanel {
         Column() {
           if (this.page === 'hub') { this.hub() }
           else if (this.page === 'bots') { this.botsList() }
+          else if (this.page === 'groups') { this.groupsPage() }
           else if (this.page === 'newbot') { this.newBotPage() }
           else if (this.page === 'newgroup') { this.newGroupPage() }
           else if (this.page === 'bot') { this.botDetail() }
@@ -657,12 +970,12 @@ export struct SettingsPanel {
           else if (this.page === 'appearance') { this.appearancePage() }
           else if (this.page === 'language') { this.languagePage() }
           else if (this.page === 'notifications') { this.notificationsPage() }
-          else if (this.page === 'location') { this.placeholderPage('位置', '工作文件夹在电脑端设置；手机端文件夹选择尚未提供。') }
           else if (this.page === 'updates') { this.updatesPage() }
           else if (this.page === 'models') { this.modelsPage() }
           else if (this.page === 'memory') { this.memoryPage() }
           else if (this.page === 'schedules') { this.schedulesPage() }
           else if (this.page === 'usage') { this.usagePage() }
+          else if (this.page === 'feedback') { this.feedbackPage() }
           else if (this.page === 'secrets') { this.secretsPage() }
           else if (this.page === 'connectors') { this.connectorsPage() }
           else if (this.page === 'capabilities') { this.capabilitiesPage() }

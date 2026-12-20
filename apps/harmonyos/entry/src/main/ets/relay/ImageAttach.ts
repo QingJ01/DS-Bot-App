@@ -1,11 +1,16 @@
 import { util } from '@kit.ArkTS';
-import { fileIo } from '@kit.CoreFileKit';
+import { fileIo, picker } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
+import { camera, cameraPicker } from '@kit.CameraKit';
+import { common } from '@kit.AbilityKit';
 
 export interface RelayPhoto { mediaType: string; data: string; name: string }
 
-const READ_LIMIT = 20 * 1024 * 1024;
+// The phone app sends up to eight attachments, and an image has to stay under 10 MiB.
+export const MAX_PHOTOS = 8;
+export const IMAGE_LIMIT = 10 * 1024 * 1024;
+// Anything larger is re-encoded as JPEG before it travels.
 const DIRECT_LIMIT = 1500 * 1024;
 
 function sniff(buffer: ArrayBuffer): string {
@@ -17,8 +22,9 @@ function sniff(buffer: ArrayBuffer): string {
   return '';
 }
 
-function encode(buffer: ArrayBuffer): string {
-  return new util.Base64Helper().encodeToStringSync(new Uint8Array(buffer));
+// Encoding a few megabytes blocks the UI thread, so it never runs synchronously.
+async function encode(buffer: ArrayBuffer): Promise<string> {
+  return new util.Base64Helper().encodeToString(new Uint8Array(buffer));
 }
 
 function fileName(uri: string, mediaType: string): string {
@@ -43,20 +49,20 @@ async function packJpeg(buffer: ArrayBuffer): Promise<ArrayBuffer> {
 }
 
 async function readRelayPhoto(uri: string): Promise<RelayPhoto> {
-  const file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+  const file = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
   try {
-    const size = fileIo.statSync(file.fd).size;
-    if (size <= 0 || size > READ_LIMIT) throw new Error('这张图片太大，无法发送。');
+    const size = (await fileIo.stat(file.fd)).size;
+    if (size <= 0 || size > IMAGE_LIMIT) throw new Error('这张图片太大，无法发送。');
     const buffer = new ArrayBuffer(size);
-    const read = fileIo.readSync(file.fd, buffer);
+    const read = await fileIo.read(file.fd, buffer);
     if (read !== size) throw new Error('无法读取所选图片。');
     const mediaType = sniff(buffer);
-    if (mediaType !== '' && size <= DIRECT_LIMIT) return { mediaType, data: encode(buffer), name: fileName(uri, mediaType) };
+    if (mediaType !== '' && size <= DIRECT_LIMIT) return { mediaType, data: await encode(buffer), name: fileName(uri, mediaType) };
     const packed = await packJpeg(buffer);
-    if (packed.byteLength <= 0 || packed.byteLength > READ_LIMIT) throw new Error('这张图片压缩后仍然太大。');
-    return { mediaType: 'image/jpeg', data: encode(packed), name: 'photo.jpg' };
+    if (packed.byteLength <= 0 || packed.byteLength > IMAGE_LIMIT) throw new Error('这张图片压缩后仍然太大。');
+    return { mediaType: 'image/jpeg', data: await encode(packed), name: 'photo.jpg' };
   } finally {
-    fileIo.closeSync(file);
+    await fileIo.close(file);
   }
 }
 
@@ -64,7 +70,7 @@ async function readRelayPhoto(uri: string): Promise<RelayPhoto> {
 export async function pickRelayPhotos(): Promise<RelayPhoto[]> {
   const options = new photoAccessHelper.PhotoSelectOptions();
   options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
-  options.maxSelectNumber = 9;
+  options.maxSelectNumber = MAX_PHOTOS;
   const picker = new photoAccessHelper.PhotoViewPicker();
   let uris: Array<string> = [];
   try {
@@ -74,6 +80,59 @@ export async function pickRelayPhotos(): Promise<RelayPhoto[]> {
     return [];
   }
   const photos: RelayPhoto[] = [];
-  for (let index = 0; index < uris.length; index++) photos.push(await readRelayPhoto(uris[index]));
+  // One photo at a time: each read holds its whole file in memory.
+  for (let index = 0; index < uris.length && photos.length < MAX_PHOTOS; index++) photos.push(await readRelayPhoto(uris[index]));
   return photos;
+}
+
+/** Opens the system camera picker and returns the captured photo (no gallery permission needed). */
+export async function pickRelayPhotoFromCamera(context: common.UIAbilityContext): Promise<RelayPhoto[]> {
+  try {
+    const result = await cameraPicker.pick(context, [cameraPicker.PickerMediaType.PHOTO], {
+      cameraPosition: camera.CameraPosition.CAMERA_POSITION_BACK,
+    });
+    if (!result || !result.resultUri) return [];
+    return [await readRelayPhoto(result.resultUri)];
+  } catch {
+    return [];
+  }
+}
+
+/** Lets the person pick image files through the system document picker. */
+export async function pickRelayImagesFromFiles(context: common.UIAbilityContext): Promise<RelayPhoto[]> {
+  try {
+    const options = new picker.DocumentSelectOptions();
+    options.maxSelectNumber = MAX_PHOTOS;
+    options.fileSuffixFilters = ['图片|.jpg,.jpeg,.png,.webp,.gif'];
+    const documentPicker = new picker.DocumentViewPicker(context);
+    const uris = await documentPicker.select(options);
+    const photos: RelayPhoto[] = [];
+    for (let index = 0; index < uris.length && photos.length < MAX_PHOTOS; index++) photos.push(await readRelayPhoto(uris[index]));
+    return photos;
+  } catch {
+    return [];
+  }
+}
+
+/** Saves a received data:image/... URL through the system document save picker. */
+export async function saveRelayImage(context: common.UIAbilityContext, dataUrl: string, name: string): Promise<boolean> {
+  const comma = dataUrl.indexOf(',');
+  if (!dataUrl.startsWith('data:image/') || comma < 0) return false;
+  try {
+    const bytes = new util.Base64Helper().decodeSync(dataUrl.slice(comma + 1));
+    const options = new picker.DocumentSaveOptions();
+    options.newFileNames = [name || 'photo.jpg'];
+    const documentPicker = new picker.DocumentViewPicker(context);
+    const uris = await documentPicker.save(options);
+    if (!uris || uris.length === 0) return false;
+    const file = await fileIo.open(uris[0], fileIo.OpenMode.READ_WRITE);
+    try {
+      await fileIo.write(file.fd, bytes.buffer);
+    } finally {
+      await fileIo.close(file);
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
